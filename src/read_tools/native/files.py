@@ -50,12 +50,22 @@ ids, size, ``mtime``/``ctime``/``atime`` and the ``is_*`` flags. User and group
 *names* are resolved only when ``resolve_names`` is true (default ``false``):
 the default path must not perform an NSS lookup, which can block or reach the
 network (T15, plan section 7.4).
+
+``hash_file`` is the fourth family-1 handler. It streams a regular file in
+:data:`READ_CHUNK_BYTES` chunks into a ``hashlib`` object and reports the hex
+digest, the number of bytes hashed, and a ``complete`` flag. Unlike
+``read_file``, a bounded read is not a failure here: when ``max_input_bytes``
+or the cooperative deadline stops the stream early, the digest of what was
+actually read is returned with ``complete: false`` (plan section 6).
+``E_TOO_LARGE`` is never raised, and ``st_size`` is never consulted, so a
+procfs file that reports zero bytes is still hashed correctly (finding M7).
 """
 
 from __future__ import annotations
 
 import codecs
 import grp
+import hashlib
 import json
 import os
 import pwd
@@ -79,11 +89,14 @@ __all__ = [
     "DEFAULT_MAX_OUTPUT_BYTES",
     "DEFAULT_MAX_VISITED",
     "HANDLERS",
+    "HASH_ALGORITHMS",
+    "HASH_FILE_HANDLER_ID",
     "LIST_DIRECTORY_HANDLER_ID",
     "MAGIC_WINDOW_BYTES",
     "READ_CHUNK_BYTES",
     "STAT_PATH_HANDLER_ID",
     "classify_binary",
+    "hash_file",
     "list_directory",
     "read_file",
     "stat_path",
@@ -97,6 +110,13 @@ LIST_DIRECTORY_HANDLER_ID: Final = "filesystem.list_directory"
 
 #: Logical handler id of the catalog's ``stat_path`` tool.
 STAT_PATH_HANDLER_ID: Final = "filesystem.stat_path"
+
+#: Logical handler id of the catalog's ``hash_file`` tool.
+HASH_FILE_HANDLER_ID: Final = "filesystem.hash_file"
+
+#: Plan section 6: the closed algorithm enum and its default.
+HASH_ALGORITHMS: Final[tuple[str, ...]] = ("sha256", "sha1", "md5")
+DEFAULT_HASH_ALGORITHM: Final = "sha256"
 
 #: Plan section 6: classify at most this many leading bytes for magic values.
 MAGIC_WINDOW_BYTES: Final = 8192
@@ -681,6 +701,97 @@ def _resolve_owner_names(uid: int, gid: int) -> tuple[str | None, str | None]:
     return user, group
 
 
+# ---------------------------------------------------------------------------
+# hash_file (row 14)
+# ---------------------------------------------------------------------------
+
+
+def hash_file(context: DispatchContext) -> HandlerResult:
+    """Return a hex digest of ``path``, plus how much of it was hashed.
+
+    ``path`` has already passed the sandboxed-path validator, so it is
+    absolute, normalized and symlink-free; ``O_NOFOLLOW`` on the open closes
+    the validator/open window as a wiring guard. ``algorithm`` is one of
+    :data:`HASH_ALGORITHMS` and defaults to ``sha256``. The handler re-checks
+    argument types only as a guard against a wiring bug.
+
+    The file is streamed in :data:`READ_CHUNK_BYTES` chunks with a deadline
+    check between chunks. Reaching ``max_input_bytes`` or exhausting the
+    cooperative deadline is **not** an error: the digest covers the bytes that
+    were read and ``complete`` is ``false`` (plan section 6, finding M7). Only
+    a non-regular file or an OS failure raises. ``st_size`` is never consulted,
+    so a procfs file reporting zero bytes is hashed correctly.
+
+    Residual risk (plan section 7.4): a single blocking ``os.read`` cannot be
+    interrupted, so a hung filesystem can outlive the deadline.
+    """
+    arguments = context.arguments
+    path = _string_argument(arguments, "path")
+    algorithm = _enum_argument(arguments, "algorithm", DEFAULT_HASH_ALGORITHM, HASH_ALGORITHMS)
+
+    limits = context.limits
+    max_input_bytes = _positive_limit(limits, "max_input_bytes", DEFAULT_MAX_INPUT_BYTES)
+
+    hasher = hashlib.new(algorithm)
+    flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK
+    fd = os.open(path, flags)
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode):
+            raise ExecutionError(
+                ErrorCode.E_NOT_REGULAR_FILE,
+                reason="not_regular_file",
+                detail=_file_type(info.st_mode),
+            )
+        bytes_hashed, complete = _hash_stream(
+            fd,
+            hasher,
+            max_input_bytes=max_input_bytes,
+            deadline=context.deadline,
+        )
+    finally:
+        os.close(fd)
+
+    data: dict[str, object] = {
+        "path": path,
+        "algorithm": algorithm,
+        "digest": hasher.hexdigest(),
+        "bytes_hashed": bytes_hashed,
+        "complete": complete,
+    }
+    payload = json.dumps(data, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    return HandlerResult(data=data, truncated=not complete, bytes_out=len(payload))
+
+
+def _hash_stream(
+    fd: int,
+    hasher: hashlib._Hash,
+    *,
+    max_input_bytes: int,
+    deadline: Deadline | None,
+) -> tuple[int, bool]:
+    """Feed ``fd`` into ``hasher`` until EOF, the cap, or the deadline.
+
+    Returns ``(bytes_hashed, complete)``. The deadline is checked *before* each
+    chunk, so an expired budget yields the digest of everything read so far
+    rather than an exception. At the byte cap one extra byte is probed (and
+    discarded) solely to distinguish "exactly at the cap" from "more follows";
+    that byte is never hashed or reported.
+    """
+    bytes_hashed = 0
+    while True:
+        if deadline is not None and deadline.expired:
+            return bytes_hashed, False
+        remaining = max_input_bytes - bytes_hashed
+        if remaining <= 0:
+            return bytes_hashed, os.read(fd, 1) == b""
+        chunk = os.read(fd, min(READ_CHUNK_BYTES, remaining))
+        if not chunk:
+            return bytes_hashed, True
+        hasher.update(chunk)
+        bytes_hashed += len(chunk)
+
+
 def _string_argument(arguments: Mapping[str, object], name: str) -> str:
     """Return a string argument or fail through the closed error enum."""
     value = arguments.get(name)
@@ -746,4 +857,5 @@ HANDLERS: Final[Mapping[str, Handler]] = {
     HANDLER_ID: read_file,
     LIST_DIRECTORY_HANDLER_ID: list_directory,
     STAT_PATH_HANDLER_ID: stat_path,
+    HASH_FILE_HANDLER_ID: hash_file,
 }
