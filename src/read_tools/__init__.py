@@ -10,9 +10,10 @@ shape it:
   before any syscall, so the JSON Schema constrains the model while the
   executor constrains reality (plan P5).
 
-The response envelope, sandboxed path policy, and §7.2 parameter validators are
-implemented so far; the public API is re-exported here so host programs import
-from one place:
+The response envelope, sandboxed path policy, §7.2 parameter validators, and the
+catalog loader (schema + linter validation, ``{cwd}``/``~`` expansion, and the
+OpenAI projection) are implemented so far; the public API is re-exported here so
+host programs import from one place:
 
     >>> from read_tools import Envelope, ErrorCode
     >>> Envelope.failure("read_file", ErrorCode.E_PATH_REFUSED).to_dict()["error"]["code"]
@@ -21,6 +22,18 @@ from one place:
 
 from __future__ import annotations
 
+from read_tools.catalog import (
+    CWD_PLACEHOLDER,
+    DEFAULT_SCHEMA_PATH,
+    EXPECTED_TOOL_COUNT,
+    SUPPORTED_SCHEMA_VERSION,
+    Catalog,
+    CatalogError,
+    CatalogTool,
+    CatalogViolation,
+    expand_placeholders,
+    load_catalog,
+)
 from read_tools.envelope import (
     ERRNO_TO_CODE,
     ERROR_MESSAGES,
@@ -65,14 +78,22 @@ from read_tools.validate import (
 )
 
 __all__ = [
+    "CWD_PLACEHOLDER",
+    "DEFAULT_SCHEMA_PATH",
     "ERRNO_TO_CODE",
     "ERROR_MESSAGES",
+    "EXPECTED_TOOL_COUNT",
     "MAX_ENV_NAME_LENGTH",
     "MAX_PATH_LENGTH",
     "MAX_PATTERN_LENGTH",
     "MAX_QUERY_LENGTH",
     "MAX_SYSTEMD_UNIT_LENGTH",
+    "SUPPORTED_SCHEMA_VERSION",
     "VALIDATOR_NAMES",
+    "Catalog",
+    "CatalogError",
+    "CatalogTool",
+    "CatalogViolation",
     "DenyMatch",
     "Envelope",
     "ErrorCode",
@@ -88,9 +109,11 @@ __all__ = [
     "code_for_os_error",
     "denies",
     "error_from_os_error",
+    "expand_placeholders",
     "first_deny",
     "is_implemented_validator",
     "is_valid_pattern",
+    "load_catalog",
     "match",
     "validate_bounded_int",
     "validate_enum_token",
