@@ -78,6 +78,7 @@ from read_tools.validate import (
 __all__ = [
     "ARGV_CHUNK_BYTES",
     "ARGV_KILL_GRACE_SECONDS",
+    "ARGV_STDERR_TAIL_BYTES",
     "AUDIT_CAPACITY",
     "AuditOutcome",
     "AuditRecord",
@@ -328,6 +329,10 @@ ARGV_CHUNK_BYTES: Final = 65536
 #: How long a child gets to honour SIGTERM before SIGKILL (plan §7.5).
 ARGV_KILL_GRACE_SECONDS: Final = 0.25
 
+#: Longest child stderr tail carried in an ``E_UPSTREAM_FAILED`` payload.
+#: Plan §6 requires the tail for ``service_status`` (≤512 bytes).
+ARGV_STDERR_TAIL_BYTES: Final = 512
+
 #: Fallback caps when a caller supplies a limit map without the argv keys.
 _DEFAULT_ARGV_MAX_OUTPUT_BYTES: Final = 262144
 _DEFAULT_ARGV_TIMEOUT_SECONDS: Final = 15.0
@@ -522,10 +527,14 @@ class BoundedCommandRunner:
             deadline=deadline,
         )
         if exit_code != 0 and not truncated:
+            details: dict[str, Any] = {"exit_code": exit_code}
+            tail = _stderr_tail(stderr)
+            if tail:
+                details["stderr_tail"] = tail
             raise ExecutionError(
                 ErrorCode.E_UPSTREAM_FAILED,
                 reason="nonzero_exit",
-                details={"exit_code": exit_code},
+                details=details,
             )
         return HandlerResult(
             data={"stdout": stdout, "stderr": stderr},
@@ -654,6 +663,17 @@ class BoundedCommandRunner:
 def _sanitise_output(raw: bytes) -> str:
     """Decode child output lossily and strip control characters (§7.1 step 8)."""
     return _CONTROL_CHAR_RE.sub("", raw.decode("utf-8", errors="replace"))
+
+
+def _stderr_tail(text: str) -> str:
+    """Return the last :data:`ARGV_STDERR_TAIL_BYTES` of sanitised stderr.
+
+    ``text`` already passed :func:`_sanitise_output`, so it carries no control
+    characters. Slicing the UTF-8 encoding bounds the *byte* length (plan §6);
+    ``errors="ignore"`` drops a code point cut in half at the boundary.
+    """
+    encoded = text.encode("utf-8", errors="replace")
+    return encoded[-ARGV_STDERR_TAIL_BYTES:].decode("utf-8", errors="ignore")
 
 
 def _positive_int_limit(
