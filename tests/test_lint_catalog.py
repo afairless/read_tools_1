@@ -180,8 +180,8 @@ def test_violation_projects_to_the_published_json_shape() -> None:
     assert json.loads(json.dumps(violation.to_dict())) == violation.to_dict()
 
 
-def test_limit_key_set_matches_plan_section_5_4() -> None:
-    """The closed set is the nine keys the plan publishes, no more and no less."""
+def test_limit_key_set_matches_plan_section_5_4_and_section_2_4() -> None:
+    """The closed set is the nine v2 keys plus v1.1's ``max_document_bytes``."""
     assert {
         "max_output_bytes",
         "max_input_bytes",
@@ -192,6 +192,7 @@ def test_limit_key_set_matches_plan_section_5_4() -> None:
         "max_matches",
         "deadline_seconds",
         "timeout_seconds",
+        "max_document_bytes",
     } == LIMIT_KEYS
 
 
@@ -202,6 +203,24 @@ def test_limit_equal_to_default_is_allowed() -> None:
         "max_output_bytes": document["limits_defaults"]["max_output_bytes"]
     }
     assert lint_catalog(document, expected_tool_count=1) == []
+
+
+def test_max_document_bytes_equal_to_default_is_allowed() -> None:
+    """The v1.1 key is recognised in both ``limits_defaults`` and tool limits."""
+    document = fixture("valid_minimal.json")
+    document["limits_defaults"]["max_document_bytes"] = 33554432
+    document["tools"][0]["limits"] = {"max_document_bytes": 16777216}
+    assert lint_catalog(document, expected_tool_count=1) == []
+
+
+def test_max_document_bytes_above_default_is_reported() -> None:
+    """The exceeds-default rule applies to the new key like any other cap."""
+    document = fixture("valid_minimal.json")
+    document["limits_defaults"]["max_document_bytes"] = 33554432
+    document["tools"][0]["limits"] = {"max_document_bytes": 33554433}
+    assert codes_and_paths(document, 1) == [
+        ("L_LIMIT_EXCEEDS_DEFAULT", "$.tools[0].limits.max_document_bytes")
+    ]
 
 
 def test_unknown_limit_key_in_defaults_is_reported() -> None:

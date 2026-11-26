@@ -21,7 +21,8 @@ Rule codes (plan section 5.7):
     A per-tool limit is higher than the same key in ``limits_defaults``.
 ``L_LIMIT_KEY_UNKNOWN``
     A ``limits`` or ``limits_defaults`` key is outside the closed section 5.4
-    set (belt-and-braces with the schema).
+    set as extended by the v1.1 plan section 2.4 (``max_document_bytes``),
+    belt-and-braces with the schema.
 ``L_BINARY_NOT_ALLOWLISTED``
     An argv tool names a binary absent from ``policy.binary_allowlist``.
 ``L_SLOT_WITHOUT_TERMINATOR``
@@ -64,7 +65,8 @@ from typing import Any
 #: v1 ships exactly the 16 tools enumerated in plan section 6.
 EXPECTED_TOOL_COUNT = 16
 
-#: The closed limit key set of plan section 5.4.
+#: The closed limit key set of plan section 5.4, extended by the v1.1 plan
+#: section 2.4 with ``max_document_bytes``.
 LIMIT_KEYS = frozenset(
     {
         "max_output_bytes",
@@ -76,6 +78,7 @@ LIMIT_KEYS = frozenset(
         "max_matches",
         "deadline_seconds",
         "timeout_seconds",
+        "max_document_bytes",
     }
 )
 
@@ -206,7 +209,7 @@ def _lint_tool_count(tools: Sequence[object], expected: int) -> list[Violation]:
 
 
 def _lint_limit_keys(limits: Mapping[str, Any], path: str) -> list[Violation]:
-    """Reject limit keys outside the closed section 5.4 set."""
+    """Reject limit keys outside the closed section 5.4 / v1.1 section 2.4 set."""
     return [
         Violation(
             "L_LIMIT_KEY_UNKNOWN",

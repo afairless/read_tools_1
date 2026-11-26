@@ -146,6 +146,9 @@ Checklist for a new tool:
    `parameters`, `returns`, and optional `limits`. Limits may only *lower* the
    defaults in `limits_defaults`; a native tool may not declare
    `timeout_seconds`, and an argv tool may not declare `deadline_seconds`.
+   The closed limit key set is v2 plan §5.4 extended by v1.1 plan §2.4 with
+   `max_document_bytes` (default 33 554 432 bytes / 32 MiB), a file-byte cap
+   that only `read_document` declares.
 3. **Use a declared validator.** Every parameter must use one of the closed
    `x-validator` names in `src/read_tools/validate.py`, or be constrained by
    ordinary JSON Schema. Do not add a `command` parameter, a write verb, or a

@@ -89,7 +89,7 @@
     "limitValue": { "type": "integer", "minimum": 1 },
     "limits": {
       "type": "object",
-      "description": "The closed limit key set of plan section 5.4.",
+      "description": "The closed limit key set of plan section 5.4, extended by the v1.1 plan section 2.4 with max_document_bytes.",
       "additionalProperties": false,
       "properties": {
         "max_output_bytes": { "$ref": "#/$defs/limitValue" },
@@ -100,7 +100,8 @@
         "max_depth": { "$ref": "#/$defs/limitValue" },
         "max_matches": { "$ref": "#/$defs/limitValue" },
         "deadline_seconds": { "$ref": "#/$defs/limitValue" },
-        "timeout_seconds": { "$ref": "#/$defs/limitValue" }
+        "timeout_seconds": { "$ref": "#/$defs/limitValue" },
+        "max_document_bytes": { "$ref": "#/$defs/limitValue" }
       }
     },
     "nativeLimits": {
@@ -115,7 +116,8 @@
         "max_visited": { "$ref": "#/$defs/limitValue" },
         "max_depth": { "$ref": "#/$defs/limitValue" },
         "max_matches": { "$ref": "#/$defs/limitValue" },
-        "deadline_seconds": { "$ref": "#/$defs/limitValue" }
+        "deadline_seconds": { "$ref": "#/$defs/limitValue" },
+        "max_document_bytes": { "$ref": "#/$defs/limitValue" }
       }
     },
     "argvLimits": {
@@ -130,7 +132,8 @@
         "max_visited": { "$ref": "#/$defs/limitValue" },
         "max_depth": { "$ref": "#/$defs/limitValue" },
         "max_matches": { "$ref": "#/$defs/limitValue" },
-        "timeout_seconds": { "$ref": "#/$defs/limitValue" }
+        "timeout_seconds": { "$ref": "#/$defs/limitValue" },
+        "max_document_bytes": { "$ref": "#/$defs/limitValue" }
       }
     },
     "validatorName": {

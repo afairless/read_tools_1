@@ -81,7 +81,8 @@ EXPECTED_ARGV_TOOLS = {
 #: Plan section 5.3's allowlist; a bare name, never a path.
 EXPECTED_BINARY_ALLOWLIST = ("systemctl", "dpkg-query", "rpm", "pacman")
 
-#: Plan section 5.4's closed limit key set with their default values.
+#: Plan section 5.4's closed limit key set with their default values, plus
+#: the v1.1 plan section 2.4 ``max_document_bytes`` default.
 EXPECTED_LIMIT_DEFAULTS = {
     "max_output_bytes": 262144,
     "max_input_bytes": 1048576,
@@ -92,6 +93,7 @@ EXPECTED_LIMIT_DEFAULTS = {
     "max_matches": 500,
     "deadline_seconds": 5,
     "timeout_seconds": 15,
+    "max_document_bytes": 33554432,
 }
 
 #: Write verbs and write-flavoured flags that must never appear in a template.
@@ -448,7 +450,7 @@ def test_allowed_roots_expand_without_placeholders(catalog: Catalog) -> None:
 
 
 def test_limit_defaults_are_the_closed_plan_set(document: dict[str, Any]) -> None:
-    """``limits_defaults`` is exactly section 5.4, no missing or extra key."""
+    """``limits_defaults`` is exactly section 5.4 plus section 2.4, no extra key."""
     assert document["limits_defaults"] == EXPECTED_LIMIT_DEFAULTS
 
 

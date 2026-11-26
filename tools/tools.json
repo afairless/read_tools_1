@@ -91,7 +91,8 @@
     "max_depth": 8,
     "max_matches": 500,
     "deadline_seconds": 5,
-    "timeout_seconds": 15
+    "timeout_seconds": 15,
+    "max_document_bytes": 33554432
   },
   "tools": [
     {

@@ -140,6 +140,17 @@ def test_valid_fixture_round_trips_through_json(name: str) -> None:
     assert json.loads(json.dumps(document)) == document
 
 
+@pytest.mark.parametrize("name", VALID_CASES)
+def test_max_document_bytes_is_accepted_in_the_tool_limit_set(name: str) -> None:
+    """The v1.1 limit key is valid in ``limits_defaults`` and per-tool limits (§2.4)."""
+    document = load_json(FIXTURE_DIR / name)
+    document["limits_defaults"]["max_document_bytes"] = 33554432
+    document["tools"][0]["limits"] = {"max_document_bytes": 16777216}
+    validator = make_validator()
+    errors = [line for error in validator.iter_errors(document) for line in error_lines(error)]
+    assert errors == []
+
+
 def test_validator_enum_matches_the_plan() -> None:
     """``x-validator`` accepts exactly the seven section 7.2 validator names."""
     schema = load_json(SCHEMA_PATH)
