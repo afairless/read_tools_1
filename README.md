@@ -25,6 +25,11 @@ The v1 catalog contains exactly 16 tools, all `read_only: true`:
 fixed, allowlisted binary from a catalog template; there is no shell and no
 caller-supplied command.
 
+The checked-in document declares `schema_version` `1.1.0`. The loader implements
+that minor version: a `1.0.x` catalog still loads but logs a minor-version
+warning, a `1.1.x` catalog loads silently, and any other major version is
+refused with `E_INVALID_CATALOG`.
+
 ## Requirements
 
 - Linux (v1 is Linux-only; unsupported platforms return `E_UNSUPPORTED_PLATFORM`)

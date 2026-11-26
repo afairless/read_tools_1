@@ -174,7 +174,7 @@ def test_catalog_file_is_present_and_json() -> None:
     assert CATALOG_PATH.is_file()
     parsed = json.loads(CATALOG_PATH.read_text(encoding="utf-8"))
     assert isinstance(parsed, dict)
-    assert parsed["schema_version"] == "1.0.0"
+    assert parsed["schema_version"] == "1.1.0"
 
 
 def test_catalog_is_schema_valid(document: dict[str, Any]) -> None:
@@ -204,7 +204,7 @@ def test_linter_cli_exits_zero_on_the_catalog(
 
 def test_catalog_loads_through_the_loader(catalog: Catalog) -> None:
     """Schema, linter, version policy and host cross-checks all pass."""
-    assert catalog.schema_version == "1.0.0"
+    assert catalog.schema_version == "1.1.0"
     assert catalog.metadata["name"] == "read_tools"
     assert catalog.metadata["handler_registry"] == "read_tools"
 

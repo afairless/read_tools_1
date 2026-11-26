@@ -279,24 +279,47 @@ def test_minor_version_mismatch_loads_with_a_warning(
 ) -> None:
     """Same-major minor drift is compatible: load, and say so once."""
     document = fixture("valid_minimal.json")
-    document["schema_version"] = "1.1.0"
+    document["schema_version"] = "1.2.0"
 
     with caplog.at_level(logging.WARNING, logger="read_tools.catalog"):
         catalog = Catalog.from_document(document, expected_tool_count=1)
 
-    assert catalog.schema_version == "1.1.0"
+    assert catalog.schema_version == "1.2.0"
+    assert "minor version" in caplog.text
+
+
+def test_supported_version_loads_silently(caplog: pytest.LogCaptureFixture) -> None:
+    """The checked-in fixtures declare exactly the loader's version (plan D18)."""
+    assert fixture("valid_minimal.json")["schema_version"] == SUPPORTED_SCHEMA_VERSION
+
+    with caplog.at_level(logging.WARNING, logger="read_tools.catalog"):
+        catalog = loaded()
+
+    assert catalog.schema_version == SUPPORTED_SCHEMA_VERSION
+    assert caplog.text == ""
+
+
+def test_v1_catalog_still_loads_with_a_warning(caplog: pytest.LogCaptureFixture) -> None:
+    """The v1 document keeps loading under the v1.1 loader, with the warning (D2)."""
+    document = fixture("valid_minimal.json")
+    document["schema_version"] = "1.0.0"
+
+    with caplog.at_level(logging.WARNING, logger="read_tools.catalog"):
+        catalog = Catalog.from_document(document, expected_tool_count=1)
+
+    assert catalog.schema_version == "1.0.0"
     assert "minor version" in caplog.text
 
 
 def test_patch_version_change_loads_silently(caplog: pytest.LogCaptureFixture) -> None:
     """A patch bump is a bug-fix document and has no compatibility signal."""
     document = fixture("valid_minimal.json")
-    document["schema_version"] = "1.0.7"
+    document["schema_version"] = "1.1.7"
 
     with caplog.at_level(logging.WARNING, logger="read_tools.catalog"):
         catalog = Catalog.from_document(document, expected_tool_count=1)
 
-    assert catalog.schema_version == "1.0.7"
+    assert catalog.schema_version == "1.1.7"
     assert caplog.text == ""
 
 

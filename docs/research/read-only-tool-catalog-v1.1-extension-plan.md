@@ -468,7 +468,7 @@ every future argv tool inherits the same re-validation:
 cwd = "/"
 if tool.cwd_slot:
     value = context.arguments.get(tool.cwd_slot)
-    cwd = context.policy.validate_path(value)        # re-walk, symlink-free
+    cwd = context.policy.validate_path(value)  # re-walk, symlink-free
     if not stat.S_ISDIR(os.lstat(cwd).st_mode):
         raise ExecutionError(ErrorCode.E_NOT_A_DIRECTORY, reason="cwd_not_directory")
 ```

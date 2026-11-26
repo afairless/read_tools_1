@@ -65,9 +65,10 @@ __all__ = [
 _LOGGER = logging.getLogger(__name__)
 
 #: The schema version this loader implements (plan section 5.1, SemVer).
-SUPPORTED_SCHEMA_VERSION: Final = "1.0.0"
+#: v1.1 is additive (plan D2/D18), so ``SUPPORTED_MINOR`` moves with it.
+SUPPORTED_SCHEMA_VERSION: Final = "1.1.0"
 SUPPORTED_MAJOR: Final = 1
-SUPPORTED_MINOR: Final = 0
+SUPPORTED_MINOR: Final = 1
 
 #: v1 ships exactly the 16 tools enumerated in plan section 6. Kept local so
 #: this module does not import the linter just for a constant.
