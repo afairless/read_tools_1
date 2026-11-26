@@ -1,0 +1,331 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://example.invalid/read-tools/toolfile.schema.json",
+  "title": "read_tools toolfile",
+  "description": "Structural constraints for a read_tools catalog document. Only the constraints published in plan section 5.6 are expressible here: closed key sets at every level, exec kind, read_only, forbidden parameter names, the declared x-validator names, and the kind-restricted limits key set. Cross-object rules (limits above defaults, binary allowlist membership, argv slot terminators, slot/parameter validator agreement, allowed-root safety) are enforced by tools/lint_catalog.py, not by this schema.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema_version", "catalog", "policy", "limits_defaults", "tools"],
+  "properties": {
+    "schema_version": {
+      "type": "string",
+      "description": "SemVer. Same major loads with a warning, a different major is E_INVALID_CATALOG.",
+      "pattern": "^[0-9]+\\.[0-9]+\\.[0-9]+$"
+    },
+    "catalog": { "$ref": "#/$defs/catalog" },
+    "policy": { "$ref": "#/$defs/policy" },
+    "limits_defaults": { "$ref": "#/$defs/limits" },
+    "tools": {
+      "type": "array",
+      "minItems": 1,
+      "items": { "$ref": "#/$defs/tool" }
+    }
+  },
+  "$defs": {
+    "catalog": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["name", "description", "handler_registry", "platforms"],
+      "properties": {
+        "name": { "type": "string", "minLength": 1 },
+        "description": { "type": "string", "minLength": 1 },
+        "handler_registry": { "type": "string", "minLength": 1 },
+        "platforms": {
+          "type": "array",
+          "minItems": 1,
+          "uniqueItems": true,
+          "items": { "enum": ["linux"] }
+        },
+        "notes": { "type": "string" }
+      }
+    },
+    "policy": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "allowed_roots",
+        "denied_paths",
+        "denied_env_patterns",
+        "symlink_policy",
+        "require_regular_file_for_read",
+        "deny_when_running_as_root",
+        "child_env",
+        "binary_allowlist"
+      ],
+      "properties": {
+        "allowed_roots": {
+          "type": "array",
+          "minItems": 1,
+          "items": { "type": "string", "minLength": 1 }
+        },
+        "denied_paths": {
+          "type": "array",
+          "items": { "type": "string", "minLength": 1 }
+        },
+        "denied_env_patterns": {
+          "type": "array",
+          "items": { "type": "string", "minLength": 1 }
+        },
+        "symlink_policy": { "enum": ["deny-any-component"] },
+        "require_regular_file_for_read": { "const": true },
+        "deny_when_running_as_root": { "type": "boolean" },
+        "child_env": {
+          "type": "object",
+          "additionalProperties": { "type": "string" }
+        },
+        "binary_allowlist": {
+          "type": "array",
+          "uniqueItems": true,
+          "items": { "type": "string", "minLength": 1 }
+        },
+        "output_sanitize": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["strip_control_chars"],
+          "properties": { "strip_control_chars": { "type": "boolean" } }
+        }
+      }
+    },
+    "limitValue": { "type": "integer", "minimum": 1 },
+    "limits": {
+      "type": "object",
+      "description": "The closed limit key set of plan section 5.4.",
+      "additionalProperties": false,
+      "properties": {
+        "max_output_bytes": { "$ref": "#/$defs/limitValue" },
+        "max_input_bytes": { "$ref": "#/$defs/limitValue" },
+        "max_lines": { "$ref": "#/$defs/limitValue" },
+        "max_entries": { "$ref": "#/$defs/limitValue" },
+        "max_visited": { "$ref": "#/$defs/limitValue" },
+        "max_depth": { "$ref": "#/$defs/limitValue" },
+        "max_matches": { "$ref": "#/$defs/limitValue" },
+        "deadline_seconds": { "$ref": "#/$defs/limitValue" },
+        "timeout_seconds": { "$ref": "#/$defs/limitValue" }
+      }
+    },
+    "nativeLimits": {
+      "type": "object",
+      "description": "Native tools have a cooperative deadline and must not declare timeout_seconds.",
+      "additionalProperties": false,
+      "properties": {
+        "max_output_bytes": { "$ref": "#/$defs/limitValue" },
+        "max_input_bytes": { "$ref": "#/$defs/limitValue" },
+        "max_lines": { "$ref": "#/$defs/limitValue" },
+        "max_entries": { "$ref": "#/$defs/limitValue" },
+        "max_visited": { "$ref": "#/$defs/limitValue" },
+        "max_depth": { "$ref": "#/$defs/limitValue" },
+        "max_matches": { "$ref": "#/$defs/limitValue" },
+        "deadline_seconds": { "$ref": "#/$defs/limitValue" }
+      }
+    },
+    "argvLimits": {
+      "type": "object",
+      "description": "argv tools have a hard wall-clock timeout and must not declare deadline_seconds.",
+      "additionalProperties": false,
+      "properties": {
+        "max_output_bytes": { "$ref": "#/$defs/limitValue" },
+        "max_input_bytes": { "$ref": "#/$defs/limitValue" },
+        "max_lines": { "$ref": "#/$defs/limitValue" },
+        "max_entries": { "$ref": "#/$defs/limitValue" },
+        "max_visited": { "$ref": "#/$defs/limitValue" },
+        "max_depth": { "$ref": "#/$defs/limitValue" },
+        "max_matches": { "$ref": "#/$defs/limitValue" },
+        "timeout_seconds": { "$ref": "#/$defs/limitValue" }
+      }
+    },
+    "validatorName": {
+      "description": "The declared validator names of plan section 7.2. An executor refuses to dispatch a parameter whose validator it does not implement.",
+      "enum": [
+        "sandboxed-path",
+        "glob-pattern",
+        "systemd-unit-name",
+        "env-name",
+        "bounded-int",
+        "query-string",
+        "enum-token"
+      ]
+    },
+    "forbiddenParameterName": {
+      "description": "Parameter names that suggest a shell command, flag list or options bag. Belt-and-braces with linter code L_FORBIDDEN_PARAM_NAME.",
+      "not": {
+        "pattern": "^(command|cmd|args|arguments|flags|options|extra.*)\\Z"
+      }
+    },
+    "typeName": {
+      "enum": ["string", "integer", "number", "boolean", "array", "object", "null"]
+    },
+    "parameterSchema": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "type": {
+          "description": "A single JSON type name, or a non-empty list of type names (e.g. [\"integer\", \"null\"]).",
+          "anyOf": [
+            { "$ref": "#/$defs/typeName" },
+            {
+              "type": "array",
+              "minItems": 1,
+              "uniqueItems": true,
+              "items": { "$ref": "#/$defs/typeName" }
+            }
+          ]
+        },
+        "description": { "type": "string" },
+        "default": true,
+        "minimum": { "type": "number" },
+        "maximum": { "type": "number" },
+        "minLength": { "type": "integer", "minimum": 0 },
+        "maxLength": { "type": "integer", "minimum": 0 },
+        "minItems": { "type": "integer", "minimum": 0 },
+        "maxItems": { "type": "integer", "minimum": 0 },
+        "pattern": { "type": "string" },
+        "enum": { "type": "array", "minItems": 1 },
+        "const": true,
+        "items": { "$ref": "#/$defs/parameterSchema" },
+        "required": {
+          "type": "array",
+          "uniqueItems": true,
+          "items": { "type": "string", "minLength": 1 }
+        },
+        "properties": {
+          "type": "object",
+          "additionalProperties": { "$ref": "#/$defs/parameterSchema" }
+        },
+        "additionalProperties": { "type": ["boolean", "object"] },
+        "x-validator": { "$ref": "#/$defs/validatorName" }
+      }
+    },
+    "parameterList": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["type", "properties"],
+      "properties": {
+        "type": { "const": "object" },
+        "description": { "type": "string" },
+        "additionalProperties": { "const": false },
+        "required": {
+          "type": "array",
+          "uniqueItems": true,
+          "items": { "type": "string", "minLength": 1 }
+        },
+        "properties": {
+          "type": "object",
+          "propertyNames": { "$ref": "#/$defs/forbiddenParameterName" },
+          "additionalProperties": { "$ref": "#/$defs/parameterSchema" }
+        }
+      }
+    },
+    "returnsSchema": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "type": { "const": "object" },
+        "description": { "type": "string" },
+        "required": {
+          "type": "array",
+          "uniqueItems": true,
+          "items": { "type": "string", "minLength": 1 }
+        },
+        "properties": {
+          "type": "object",
+          "additionalProperties": { "$ref": "#/$defs/parameterSchema" }
+        },
+        "additionalProperties": { "type": ["boolean", "object"] }
+      }
+    },
+    "nativeExec": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["kind", "handler"],
+      "properties": {
+        "kind": { "const": "native" },
+        "handler": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Logical handler identifier resolved by the host registry, never an import path."
+        }
+      }
+    },
+    "argvSlot": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["from", "validator"],
+      "properties": {
+        "from": { "type": "string", "minLength": 1 },
+        "validator": { "$ref": "#/$defs/validatorName" }
+      }
+    },
+    "argvExec": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["kind", "binary", "argv"],
+      "properties": {
+        "kind": { "const": "argv" },
+        "binary": { "type": "string", "minLength": 1 },
+        "argv": {
+          "type": "array",
+          "minItems": 1,
+          "items": { "type": "string" }
+        },
+        "slots": {
+          "type": "object",
+          "additionalProperties": { "$ref": "#/$defs/argvSlot" }
+        },
+        "env": {
+          "type": "object",
+          "additionalProperties": { "type": "string" }
+        },
+        "cwd": { "type": "string", "minLength": 1 },
+        "stdin": { "enum": ["devnull"] }
+      }
+    },
+    "tool": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "name",
+        "category",
+        "read_only",
+        "description",
+        "exec",
+        "parameters"
+      ],
+      "properties": {
+        "name": { "type": "string", "minLength": 1 },
+        "title": { "type": "string", "minLength": 1 },
+        "category": { "type": "string", "minLength": 1 },
+        "read_only": { "const": true },
+        "description": { "type": "string", "minLength": 1 },
+        "exec": {
+          "oneOf": [
+            { "$ref": "#/$defs/nativeExec" },
+            { "$ref": "#/$defs/argvExec" }
+          ]
+        },
+        "parameters": { "$ref": "#/$defs/parameterList" },
+        "returns": { "$ref": "#/$defs/returnsSchema" },
+        "limits": { "$ref": "#/$defs/limits" }
+      },
+      "allOf": [
+        {
+          "if": {
+            "required": ["exec"],
+            "properties": { "exec": { "properties": { "kind": { "const": "native" } } } }
+          },
+          "then": {
+            "properties": { "limits": { "$ref": "#/$defs/nativeLimits" } }
+          }
+        },
+        {
+          "if": {
+            "required": ["exec"],
+            "properties": { "exec": { "properties": { "kind": { "const": "argv" } } } }
+          },
+          "then": {
+            "properties": { "limits": { "$ref": "#/$defs/argvLimits" } }
+          }
+        }
+      ]
+    }
+  }
+}

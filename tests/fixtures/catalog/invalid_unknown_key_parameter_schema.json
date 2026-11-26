@@ -1,0 +1,141 @@
+{
+  "schema_version": "1.0.0",
+  "catalog": {
+    "name": "read_tools",
+    "description": "Read-only inspection tools for a local Linux system.",
+    "handler_registry": "read_tools",
+    "platforms": [
+      "linux"
+    ],
+    "notes": "No tool in this catalog modifies state."
+  },
+  "policy": {
+    "allowed_roots": [
+      "~",
+      "{cwd}",
+      "/etc",
+      "/proc",
+      "/usr/share"
+    ],
+    "denied_paths": [
+      "**/.ssh/**",
+      "**/.gnupg/**",
+      "**/.env",
+      "/etc/shadow*",
+      "/proc/**/mem",
+      "/dev/**"
+    ],
+    "denied_env_patterns": [
+      "*KEY*",
+      "*TOKEN*",
+      "*SECRET*",
+      "*PASSW*"
+    ],
+    "symlink_policy": "deny-any-component",
+    "require_regular_file_for_read": true,
+    "deny_when_running_as_root": true,
+    "child_env": {
+      "PATH": "/usr/bin:/usr/sbin",
+      "LC_ALL": "C"
+    },
+    "binary_allowlist": [
+      "systemctl",
+      "dpkg-query",
+      "rpm",
+      "pacman"
+    ],
+    "output_sanitize": {
+      "strip_control_chars": true
+    }
+  },
+  "limits_defaults": {
+    "max_output_bytes": 262144,
+    "max_input_bytes": 1048576,
+    "max_lines": 2000,
+    "max_entries": 1000,
+    "max_visited": 50000,
+    "max_depth": 8,
+    "max_matches": 500,
+    "deadline_seconds": 5,
+    "timeout_seconds": 15
+  },
+  "tools": [
+    {
+      "name": "read_file",
+      "title": "Read text file",
+      "category": "filesystem",
+      "read_only": true,
+      "description": "Returns at most limit lines of a UTF-8 text file starting at line offset.",
+      "exec": {
+        "kind": "native",
+        "handler": "filesystem.read_file"
+      },
+      "parameters": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "path"
+        ],
+        "properties": {
+          "path": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 4096,
+            "x-validator": "sandboxed-path",
+            "description": "Absolute or ~-relative path to a regular text file.",
+            "format": "uri"
+          },
+          "offset": {
+            "type": "integer",
+            "minimum": 1,
+            "default": 1,
+            "x-validator": "bounded-int",
+            "description": "1-based first line to return."
+          },
+          "limit": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 2000,
+            "default": 200,
+            "x-validator": "bounded-int",
+            "description": "Maximum number of lines."
+          }
+        }
+      },
+      "returns": {
+        "type": "object",
+        "required": [
+          "path",
+          "lines",
+          "total_lines",
+          "truncated",
+          "content"
+        ],
+        "properties": {
+          "path": {
+            "type": "string"
+          },
+          "lines": {
+            "type": "integer"
+          },
+          "total_lines": {
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "truncated": {
+            "type": "boolean"
+          },
+          "content": {
+            "type": "string"
+          }
+        }
+      },
+      "limits": {
+        "max_output_bytes": 262144,
+        "max_lines": 2000
+      }
+    }
+  ]
+}
