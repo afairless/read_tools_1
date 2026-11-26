@@ -3,8 +3,8 @@
 The executor's structural pass (plan §7.1 step 3) checks JSON Schema shape; this
 module implements the named validators that the schema can only *name*
 (``x-validator``) and the per-parameter chain that invokes exactly one of them.
-The v1.1 extension adds ``git-revision`` and ``repo-relative-path`` (plan §3.2)
-next to the original seven.
+The v1.1 extension adds ``git-revision``, ``repo-relative-path`` and
+``table-identifier`` (plan §3.2) next to the original seven.
 
 Chain invariant: the value a handler or an argv slot receives is the value this
 module returned, and no validator coerces, expands, or rewrites it. Only
@@ -53,6 +53,7 @@ __all__ = [
     "MAX_QUERY_LENGTH",
     "MAX_REPO_RELATIVE_PATH_LENGTH",
     "MAX_SYSTEMD_UNIT_LENGTH",
+    "MAX_TABLE_IDENTIFIER_LENGTH",
     "VALIDATOR_NAMES",
     "ValidationError",
     "ValidatorName",
@@ -67,6 +68,7 @@ __all__ = [
     "validate_repo_relative_path",
     "validate_sandboxed_path",
     "validate_systemd_unit_name",
+    "validate_table_identifier",
 ]
 
 #: Plan §7.2: ``query-string`` length cap.
@@ -84,8 +86,35 @@ MAX_GIT_REVISION_LENGTH: Final = 128
 #: Plan §3.2 (v1.1): ``repo-relative-path`` length cap, the v1 path cap.
 MAX_REPO_RELATIVE_PATH_LENGTH: Final = 4096
 
+#: Plan §3.2 (v1.1): ``table-identifier`` length cap (64 characters).
+MAX_TABLE_IDENTIFIER_LENGTH: Final = 64
+
 _SYSTEMD_UNIT_RE: Final = re.compile(r"[A-Za-z0-9@._:-]{1,128}")
 _ENV_NAME_RE: Final = re.compile(r"[A-Za-z_][A-Za-z0-9_]{0,127}")
+
+#: Plan §3.2: the complete ``table-identifier`` shape. SQLite table and
+#: column names are quoted after validation, so the validator only has to
+#: admit the ASCII identifier alphabet and its 64-character cap.
+_TABLE_IDENTIFIER_RE: Final = re.compile(r"[A-Za-z_][A-Za-z0-9_]{0,63}")
+
+#: Plan §3.2: the first character of a table identifier.
+_TABLE_IDENTIFIER_START_RE: Final = re.compile(r"[A-Za-z_]")
+
+#: Audit-reason vocabulary for ``table-identifier`` (plan §3.2).
+_TABLE_IDENTIFIER_REASONS: Final[frozenset[str]] = frozenset(
+    {
+        "not_a_string",
+        "empty",
+        "too_long",
+        "control_character",
+        "whitespace",
+        "leading_dash",
+        "leading_dot",
+        "leading_tilde",
+        "invalid_start",
+        "invalid_character",
+    }
+)
 
 #: Plan §3.2: the closed ``git-revision`` character set. ``:`` is absent so
 #: ``HEAD:/etc/passwd``-style path syntax cannot be expressed.
@@ -155,10 +184,18 @@ class ValidatorName(StrEnum):
     ENUM_TOKEN = "enum-token"
     GIT_REVISION = "git-revision"
     REPO_RELATIVE_PATH = "repo-relative-path"
+    TABLE_IDENTIFIER = "table-identifier"
 
 
 #: Closed set used by the catalog loader (row 8) to reject unimplemented names.
 VALIDATOR_NAMES: Final[frozenset[str]] = frozenset(member.value for member in ValidatorName)
+
+#: The closed reason vocabularies for the three v1.1 validators.
+_REASON_VOCABULARIES: Final[dict[ValidatorName, frozenset[str]]] = {
+    ValidatorName.GIT_REVISION: _GIT_REVISION_REASONS,
+    ValidatorName.REPO_RELATIVE_PATH: _REPO_RELATIVE_PATH_REASONS,
+    ValidatorName.TABLE_IDENTIFIER: _TABLE_IDENTIFIER_REASONS,
+}
 
 
 class ValidationError(ValueError):
@@ -250,6 +287,8 @@ def validate_parameter(
         return validate_git_revision(value, parameter=parameter)
     if name is ValidatorName.REPO_RELATIVE_PATH:
         return validate_repo_relative_path(value, parameter=parameter)
+    if name is ValidatorName.TABLE_IDENTIFIER:
+        return validate_table_identifier(value, parameter=parameter)
     return validate_enum_token(value, enum, parameter=parameter)
 
 
@@ -542,6 +581,43 @@ def validate_repo_relative_path(value: object, *, parameter: str = "path") -> st
 
 
 # ---------------------------------------------------------------------------
+# table-identifier (v1.1, plan §3.2)
+# ---------------------------------------------------------------------------
+
+
+def validate_table_identifier(value: object, *, parameter: str = "table") -> str:
+    """Validate a SQLite table or column name against plan §3.2.
+
+    Accepted shape: ``^[A-Za-z_][A-Za-z0-9_]{0,63}$``. The value is quoted by
+    the database layer (``"`` doubled to ``""``) and bound parameters carry
+    every non-identifier value, so this validator never sees SQL text. The
+    leading ``-``/``.``/``~`` and control-character gates mirror the other
+    v1.1 validators even though the regex already excludes them, so the
+    audit reason stays specific.
+    """
+    text = _require_string(value, ValidatorName.TABLE_IDENTIFIER, parameter)
+    if not text:
+        raise _reason(ValidatorName.TABLE_IDENTIFIER, parameter, "empty")
+    if len(text) > MAX_TABLE_IDENTIFIER_LENGTH:
+        raise _reason(ValidatorName.TABLE_IDENTIFIER, parameter, "too_long")
+    if _has_control(text):
+        raise _reason(ValidatorName.TABLE_IDENTIFIER, parameter, "control_character")
+    if any(char.isspace() for char in text):
+        raise _reason(ValidatorName.TABLE_IDENTIFIER, parameter, "whitespace")
+    leading = _V1_1_LEADING_REASONS.get(text[0])
+    if leading is not None:
+        raise _reason(ValidatorName.TABLE_IDENTIFIER, parameter, leading)
+    if _TABLE_IDENTIFIER_RE.fullmatch(text) is None:
+        reason = (
+            "invalid_start"
+            if _TABLE_IDENTIFIER_START_RE.fullmatch(text[0]) is None
+            else "invalid_character"
+        )
+        raise _reason(ValidatorName.TABLE_IDENTIFIER, parameter, reason)
+    return text
+
+
+# ---------------------------------------------------------------------------
 # enum-token
 # ---------------------------------------------------------------------------
 
@@ -574,11 +650,7 @@ def _reason(validator: ValidatorName, parameter: str, reason: str) -> Validation
     The v1.1 validators use a closed tag set so the audit record cannot grow a
     typo. An unlisted tag is a host bug, not model input, and fails loudly.
     """
-    vocabulary = (
-        _GIT_REVISION_REASONS
-        if validator is ValidatorName.GIT_REVISION
-        else _REPO_RELATIVE_PATH_REASONS
-    )
+    vocabulary = _REASON_VOCABULARIES[validator]
     if reason not in vocabulary:
         raise ValueError(f"{reason!r} is not a {validator.value} reason")
     return ValidationError(validator.value, parameter, reason)

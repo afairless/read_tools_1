@@ -2,9 +2,10 @@
 
 Three contracts are pinned here:
 
-* the named validators of plan §7.2 and the two v1.1 additions
-  (``git-revision`` and ``repo-relative-path``), including their exact length,
-  charset, token, and bound rules and their audit-friendly rejection reasons;
+* the named validators of plan §7.2 and the three v1.1 additions
+  (``git-revision``, ``repo-relative-path`` and ``table-identifier``),
+  including their exact length, charset, token, and bound rules and their
+  audit-friendly rejection reasons;
 * the injection corpus split of plan §10.1, stored under
   ``tests/fixtures/injection/`` as a complete matrix: every payload names the
   validator classes that must reject it and the classes that must accept it
@@ -41,6 +42,7 @@ from read_tools.validate import (
     MAX_QUERY_LENGTH,
     MAX_REPO_RELATIVE_PATH_LENGTH,
     MAX_SYSTEMD_UNIT_LENGTH,
+    MAX_TABLE_IDENTIFIER_LENGTH,
     VALIDATOR_NAMES,
     ValidationError,
     ValidatorName,
@@ -55,6 +57,7 @@ from read_tools.validate import (
     validate_repo_relative_path,
     validate_sandboxed_path,
     validate_systemd_unit_name,
+    validate_table_identifier,
 )
 
 FIXTURE_DIR = Path(__file__).resolve().parent / "fixtures" / "injection"
@@ -131,6 +134,7 @@ STRING_VALIDATOR_NAMES = (
     ValidatorName.QUERY_STRING,
     ValidatorName.GIT_REVISION,
     ValidatorName.REPO_RELATIVE_PATH,
+    ValidatorName.TABLE_IDENTIFIER,
 )
 
 SYSTEMD_UNIT_RE = re.compile(r"[A-Za-z0-9@._:-]{1,128}")
@@ -250,13 +254,13 @@ def test_must_be_inert_corpus(entry: dict[str, Any], sandbox: Policy) -> None:
 
 
 def test_corpus_sizes_match_the_plan() -> None:
-    """The normative corpus is transcribed exactly: 37 rejects and 12 inerts."""
-    assert len(MUST_REJECT["payloads"]) == 37
-    assert len(MUST_BE_INERT["payloads"]) == 12
+    """The normative corpus is transcribed exactly: 46 rejects and 16 inerts."""
+    assert len(MUST_REJECT["payloads"]) == 46
+    assert len(MUST_BE_INERT["payloads"]) == 16
 
 
 def test_corpus_partitions_every_string_validator_class() -> None:
-    """Every payload declares a complete, disjoint verdict for all seven classes."""
+    """Every payload declares a complete, disjoint verdict for all eight classes."""
     classes = {member.value for member in STRING_VALIDATOR_NAMES}
     assert set(MUST_REJECT["validator_classes"]) == classes
     assert set(MUST_BE_INERT["validator_classes"]) == classes
@@ -847,6 +851,75 @@ def test_repo_relative_path_rejects_non_string() -> None:
 
 
 # ---------------------------------------------------------------------------
+# table-identifier (v1.1, plan §3.2)
+# ---------------------------------------------------------------------------
+
+VALID_TABLE_IDENTIFIERS = (
+    "t",
+    "_private",
+    "order_total",
+    "select",
+    "sqlite_master",
+    "a" * MAX_TABLE_IDENTIFIER_LENGTH,
+)
+
+INVALID_TABLE_IDENTIFIERS = (
+    ("", "empty"),
+    ("a" * (MAX_TABLE_IDENTIFIER_LENGTH + 1), "too_long"),
+    ("a\nb", "control_character"),
+    ("a\x00b", "control_character"),
+    ("a b", "whitespace"),
+    ("-t", "leading_dash"),
+    (".t", "leading_dot"),
+    ("~t", "leading_tilde"),
+    ("1t", "invalid_start"),
+    ("main.t", "invalid_character"),
+    ("t; DROP TABLE x", "whitespace"),
+    ('x"; DROP TABLE t; --', "whitespace"),
+    ('t" OR 1=1 --', "whitespace"),
+    ("naïve", "invalid_character"),
+    ("t-name", "invalid_character"),
+    ("t name", "whitespace"),
+)
+
+
+@pytest.mark.parametrize("identifier", VALID_TABLE_IDENTIFIERS)
+def test_table_identifier_accepts_valid_names(identifier: str) -> None:
+    """Legal identifiers round-trip byte-for-byte; SQL keywords are not filtered."""
+    assert validate_table_identifier(identifier) == identifier
+
+
+@pytest.mark.parametrize(("identifier", "reason"), INVALID_TABLE_IDENTIFIERS)
+def test_table_identifier_rejections_have_auditable_reasons(identifier: str, reason: str) -> None:
+    """Every §3.2 rule maps to one closed-vocabulary reason tag."""
+    with pytest.raises(ValidationError) as info:
+        validate_table_identifier(identifier)
+    exc = info.value
+    assert exc.code is ErrorCode.E_INVALID_ARGUMENT
+    assert exc.validator == ValidatorName.TABLE_IDENTIFIER.value
+    assert exc.reason == reason
+    if identifier:
+        assert identifier not in str(exc)
+
+
+def test_table_identifier_rejects_non_string() -> None:
+    """No coercion from a non-string; the gate is total over ``object``."""
+    with pytest.raises(ValidationError) as info:
+        validate_table_identifier(cast(str, 1))
+    assert info.value.reason == "not_a_string"
+
+
+def test_table_identifier_length_boundary() -> None:
+    """Exactly 64 characters is accepted; 65 is rejected."""
+    assert validate_table_identifier("a" * MAX_TABLE_IDENTIFIER_LENGTH) == (
+        "a" * MAX_TABLE_IDENTIFIER_LENGTH
+    )
+    with pytest.raises(ValidationError) as info:
+        validate_table_identifier("a" * (MAX_TABLE_IDENTIFIER_LENGTH + 1))
+    assert info.value.reason == "too_long"
+
+
+# ---------------------------------------------------------------------------
 # enum-token
 # ---------------------------------------------------------------------------
 
@@ -888,7 +961,7 @@ def test_enum_token_rejects_empty_allowed_set_and_non_string() -> None:
 
 
 def test_validator_names_are_exactly_the_plan_list() -> None:
-    """Nine names, spelled exactly as ``x-validator`` spells them."""
+    """Ten names, spelled exactly as ``x-validator`` spells them."""
     assert {
         "sandboxed-path",
         "glob-pattern",
@@ -899,6 +972,7 @@ def test_validator_names_are_exactly_the_plan_list() -> None:
         "enum-token",
         "git-revision",
         "repo-relative-path",
+        "table-identifier",
     } == VALIDATOR_NAMES
 
 
@@ -908,6 +982,7 @@ def test_is_implemented_validator() -> None:
     assert is_implemented_validator("systemd-unit-name") is True
     assert is_implemented_validator("git-revision") is True
     assert is_implemented_validator("repo-relative-path") is True
+    assert is_implemented_validator("table-identifier") is True
     assert is_implemented_validator("yaml-fragment") is False
     assert is_implemented_validator("") is False
 
@@ -941,6 +1016,9 @@ def test_chain_dispatches_every_validator_by_string_and_enum(sandbox: Policy) ->
     assert validate_parameter("revision", "HEAD~2", validator="git-revision") == "HEAD~2"
     assert (
         validate_parameter("path", "src/main.py", validator="repo-relative-path") == "src/main.py"
+    )
+    assert validate_parameter("table", "order_total", validator="table-identifier") == (
+        "order_total"
     )
     assert validate_parameter("sort", "asc", validator="enum-token", enum=("asc", "desc")) == "asc"
 
@@ -1173,13 +1251,26 @@ def test_path_result_invariants(text: str, sandbox: Policy) -> None:
 
 
 # ---------------------------------------------------------------------------
-# Property-based tests for the two v1.1 validators (plan §3.2)
+# Property-based tests for the three v1.1 validators (plan §3.2)
 # ---------------------------------------------------------------------------
 
 GIT_REVISION_CHARS = frozenset(string.ascii_letters + string.digits + "._~^@/-")
 GIT_REVISION_START = frozenset(string.ascii_letters + string.digits + "_@")
 REPO_PATH_FORBIDDEN = frozenset("*?[]")
 REPO_PATH_ALPHABET = "abcZ09._~^@/-:*?[]\\ \n\t\x00é%$"
+TABLE_IDENTIFIER_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]{0,63}")
+TABLE_IDENTIFIER_ALPHABET = "abcZ09_.-~é \n\t\x00;\"'"
+
+
+def _predicate_table_identifier(text: str) -> bool:
+    """The §3.2 predicate for table identifiers, independent of the code."""
+    if not text or len(text) > MAX_TABLE_IDENTIFIER_LENGTH:
+        return False
+    if _has_control(text) or any(char.isspace() for char in text):
+        return False
+    if text[0] in "-.~":
+        return False
+    return TABLE_IDENTIFIER_RE.fullmatch(text) is not None
 
 
 def _predicate_git_revision(text: str) -> bool:
@@ -1231,6 +1322,13 @@ def test_git_revision_property(text: str) -> None:
 def test_repo_relative_path_property(text: str) -> None:
     """Accepted exactly when every §3.2 rule holds; accepted paths are unchanged."""
     _assert_acceptance(validate_repo_relative_path, text, _predicate_repo_relative_path(text))
+
+
+@given(text=st.text(alphabet=TABLE_IDENTIFIER_ALPHABET, max_size=80))
+@settings(max_examples=300, deadline=None)
+def test_table_identifier_property(text: str) -> None:
+    """Accepted exactly when every §3.2 rule holds; accepted names are unchanged."""
+    _assert_acceptance(validate_table_identifier, text, _predicate_table_identifier(text))
 
 
 @given(

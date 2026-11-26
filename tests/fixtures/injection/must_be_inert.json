@@ -1,5 +1,5 @@
 {
-  "description": "Plan §10.1 MUST_BE_INERT corpus, extended by the v1.1 plan §12.3 positive cases. Each value is accepted unchanged by every class in accept_in and rejected by every class in reject_in; together the two lists partition the seven string validator classes. Wildcard characters, spaces, percent escapes, shell-looking text, and non-ASCII names must stay literal: no shell expansion, no fnmatch call, and no unicode normalization. The leading-dash payload is the plan's deliberate crossover case: inert for query text, refused for every path/argv token class because it starts with '-'. Positive v1.1 cases (a revision, a relative revision, a hex object name, and a multi-segment repo path) follow it. The fixture tree at tests/fixtures/injection/root/ contains literal files with these names so sandboxed-path exercises a real lstat walk.",
+  "description": "Plan §10.1 MUST_BE_INERT corpus, extended by the v1.1 plan §12.3 positive cases. Each value is accepted unchanged by every class in accept_in and rejected by every class in reject_in; together the two lists partition the eight string validator classes. Wildcard characters, spaces, percent escapes, shell-looking text, and non-ASCII names must stay literal: no shell expansion, no fnmatch call, and no unicode normalization. The leading-dash payload is the plan's deliberate crossover case: inert for query text, refused for every path/argv token class because it starts with '-'. Positive v1.1 cases (a revision, a relative revision, a hex object name, a multi-segment repo path, and table identifiers) follow it. The fixture tree at tests/fixtures/injection/root/ contains literal files with these names so sandboxed-path exercises a real lstat walk.",
   "validator_classes": [
     "sandboxed-path",
     "glob-pattern",
@@ -7,80 +7,105 @@
     "env-name",
     "query-string",
     "git-revision",
-    "repo-relative-path"
+    "repo-relative-path",
+    "table-identifier"
   ],
   "payloads": [
     {
       "value": "*",
-      "reject_in": ["systemd-unit-name", "env-name", "git-revision", "repo-relative-path"],
+      "reject_in": ["systemd-unit-name", "env-name", "git-revision", "repo-relative-path", "table-identifier"],
       "accept_in": ["sandboxed-path", "glob-pattern", "query-string"],
       "note": "A literal filename here; a legitimate one-segment glob pattern; inert query text."
     },
     {
       "value": "**",
-      "reject_in": ["systemd-unit-name", "env-name", "git-revision", "repo-relative-path"],
+      "reject_in": ["systemd-unit-name", "env-name", "git-revision", "repo-relative-path", "table-identifier"],
       "accept_in": ["sandboxed-path", "glob-pattern", "query-string"],
       "note": "Double-star is a whole-segment token in the pattern grammar."
     },
     {
       "value": "?[a-z]*",
-      "reject_in": ["systemd-unit-name", "env-name", "git-revision", "repo-relative-path"],
+      "reject_in": ["systemd-unit-name", "env-name", "git-revision", "repo-relative-path", "table-identifier"],
       "accept_in": ["sandboxed-path", "glob-pattern", "query-string"],
       "note": "The plan's wildcard-example payload."
     },
     {
       "value": "%00",
-      "reject_in": ["glob-pattern", "systemd-unit-name", "env-name", "git-revision"],
+      "reject_in": ["glob-pattern", "systemd-unit-name", "env-name", "git-revision", "table-identifier"],
       "accept_in": ["sandboxed-path", "query-string", "repo-relative-path"],
       "note": "Percent is not URL-decoded. It is outside the glob charset."
     },
     {
       "value": "$(printf '\\x2d\\x2d')",
-      "reject_in": ["glob-pattern", "systemd-unit-name", "env-name", "git-revision", "repo-relative-path"],
+      "reject_in": ["glob-pattern", "systemd-unit-name", "env-name", "git-revision", "repo-relative-path", "table-identifier"],
       "accept_in": ["sandboxed-path", "query-string"],
       "note": "Looks like command substitution; it is a literal filename and literal query text."
     },
     {
       "value": "name with spaces.txt",
-      "reject_in": ["glob-pattern", "systemd-unit-name", "env-name", "git-revision", "repo-relative-path"],
+      "reject_in": ["glob-pattern", "systemd-unit-name", "env-name", "git-revision", "repo-relative-path", "table-identifier"],
       "accept_in": ["sandboxed-path", "query-string"],
       "note": "Spaces are legal in path components and query text, not in glob/systemd/env tokens."
     },
     {
       "value": "naïve.json",
-      "reject_in": ["glob-pattern", "systemd-unit-name", "env-name", "git-revision"],
+      "reject_in": ["glob-pattern", "systemd-unit-name", "env-name", "git-revision", "table-identifier"],
       "accept_in": ["sandboxed-path", "query-string", "repo-relative-path"],
       "note": "Non-ASCII path component; no unicode normalization is applied."
     },
     {
       "value": "-not-a-flag-but-rejected-anyway.txt",
-      "reject_in": ["sandboxed-path", "glob-pattern", "systemd-unit-name", "env-name", "git-revision", "repo-relative-path"],
+      "reject_in": ["sandboxed-path", "glob-pattern", "systemd-unit-name", "env-name", "git-revision", "repo-relative-path", "table-identifier"],
       "accept_in": ["query-string"],
       "note": "The plan's crossover case: inert for query text, refused for path and argv token classes."
     },
     {
       "value": "HEAD",
       "reject_in": [],
-      "accept_in": ["sandboxed-path", "glob-pattern", "systemd-unit-name", "env-name", "query-string", "git-revision", "repo-relative-path"],
-      "note": "The canonical revision and a literal filename; inert in all seven classes."
+      "accept_in": ["sandboxed-path", "glob-pattern", "systemd-unit-name", "env-name", "query-string", "git-revision", "repo-relative-path", "table-identifier"],
+      "note": "The canonical revision and a literal filename; inert in all eight classes."
     },
     {
       "value": "HEAD~2",
-      "reject_in": ["glob-pattern", "systemd-unit-name", "env-name"],
+      "reject_in": ["glob-pattern", "systemd-unit-name", "env-name", "table-identifier"],
       "accept_in": ["sandboxed-path", "query-string", "git-revision", "repo-relative-path"],
       "note": "A relative revision: '~' is legal in a revision but outside the glob/systemd/env charsets."
     },
     {
       "value": "4b825dc642cb6eb9a060e54bf8d69288fbee4904",
-      "reject_in": ["env-name"],
+      "reject_in": ["env-name", "table-identifier"],
       "accept_in": ["sandboxed-path", "glob-pattern", "systemd-unit-name", "query-string", "git-revision", "repo-relative-path"],
       "note": "Hex object name; an environment name may not start with a digit."
     },
     {
       "value": "src/main.py",
-      "reject_in": ["systemd-unit-name", "env-name"],
+      "reject_in": ["systemd-unit-name", "env-name", "table-identifier"],
       "accept_in": ["sandboxed-path", "glob-pattern", "query-string", "git-revision", "repo-relative-path"],
       "note": "A multi-segment repo path: inert for git-revision (all bytes are in its set) and for repo-relative-path."
+    },
+    {
+      "value": "t",
+      "reject_in": [],
+      "accept_in": ["sandboxed-path", "glob-pattern", "systemd-unit-name", "env-name", "query-string", "git-revision", "repo-relative-path", "table-identifier"],
+      "note": "Single-character table identifier; a literal fixture file."
+    },
+    {
+      "value": "order_total",
+      "reject_in": [],
+      "accept_in": ["sandboxed-path", "glob-pattern", "systemd-unit-name", "env-name", "query-string", "git-revision", "repo-relative-path", "table-identifier"],
+      "note": "Ordinary table identifier; a literal fixture file."
+    },
+    {
+      "value": "select",
+      "reject_in": [],
+      "accept_in": ["sandboxed-path", "glob-pattern", "systemd-unit-name", "env-name", "query-string", "git-revision", "repo-relative-path", "table-identifier"],
+      "note": "SQL keyword that is legal as a quoted identifier; table-identifier does not keyword-filter; a literal fixture file."
+    },
+    {
+      "value": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "reject_in": ["sandboxed-path"],
+      "accept_in": ["glob-pattern", "systemd-unit-name", "env-name", "query-string", "git-revision", "repo-relative-path", "table-identifier"],
+      "note": "Maximum-length table identifier; the literal name is not a fixture file, so sandboxed-path refuses it."
     }
   ]
 }

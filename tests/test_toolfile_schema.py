@@ -25,9 +25,10 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 SCHEMA_PATH = REPO_ROOT / "tools" / "toolfile.schema.json"
 FIXTURE_DIR = Path(__file__).resolve().parent / "fixtures" / "catalog"
 
-#: Validator names declared by plan section 7.2. The schema's ``x-validator``
-#: enum must match this set exactly: the executor refuses to dispatch anything
-#: else, and the catalog loader refuses such a file.
+#: Validator names declared by plan section 7.2 and v1.1 section 3.2. The
+#: schema's ``x-validator`` enum must match this set exactly: the executor
+#: refuses to dispatch anything else, and the catalog loader refuses such a
+#: file.
 DECLARED_VALIDATORS = {
     "sandboxed-path",
     "glob-pattern",
@@ -38,6 +39,7 @@ DECLARED_VALIDATORS = {
     "enum-token",
     "git-revision",
     "repo-relative-path",
+    "table-identifier",
 }
 
 #: (fixture, expected instance path, message fragment). Together the pair proves

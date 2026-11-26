@@ -386,6 +386,7 @@ def test_all_plan_validators_are_implemented_by_default() -> None:
         "enum-token",
         "git-revision",
         "repo-relative-path",
+        "table-identifier",
     } == VALIDATOR_NAMES
     loaded()
     load_fixture("valid_argv.json")

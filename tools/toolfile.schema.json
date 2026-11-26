@@ -147,7 +147,8 @@
         "query-string",
         "enum-token",
         "git-revision",
-        "repo-relative-path"
+        "repo-relative-path",
+        "table-identifier"
       ]
     },
     "forbiddenParameterName": {
