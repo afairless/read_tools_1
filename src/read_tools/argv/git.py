@@ -1,4 +1,5 @@
-"""argv-backed git inspection: ``git_log`` and ``git_diff`` (v1.1 plan §4.1, §4.2, §6, §7.1).
+"""argv-backed git inspection: ``git_log``, ``git_diff`` and ``git_show``
+(v1.1 plan sections 4.1-4.3, 6 and 7.1).
 
 Git is safe to *read* with, but a repository can be made to run programs through
 configuration (``pager``, ``diff.external``, ``diff.<driver>.textconv``,
@@ -133,14 +134,23 @@ __all__ = [
     "GIT_LOG_STDIN",
     "GIT_LOG_TOOL",
     "GIT_LOG_TOOL_NAME",
+    "GIT_SHOW_BASE_ARGV",
+    "GIT_SHOW_LIMITS",
+    "GIT_SHOW_RETURNS",
+    "GIT_SHOW_STDIN",
+    "GIT_SHOW_TOOL",
+    "GIT_SHOW_TOOL_NAME",
     "GIT_STDIN",
     "GitDiffRunner",
     "GitLogRunner",
+    "GitShowRunner",
     "parse_git_log",
     "render_git_diff_argv",
     "render_git_log_argv",
+    "render_git_show_argv",
     "require_git_diff_tool",
     "require_git_log_tool",
+    "require_git_show_tool",
 ]
 
 #: Catalog tool name; the executor looks tools up by exact match (plan §7.1).
@@ -460,6 +470,117 @@ GIT_DIFF_TOOL: Final[Mapping[str, Any]] = {
 }
 
 
+# ---------------------------------------------------------------------------
+# git_show (v1.1 plan §4.3)
+# ---------------------------------------------------------------------------
+
+#: Catalog tool name for reading one object's contents.
+GIT_SHOW_TOOL_NAME: Final = "git_show"
+
+#: The plan §4.3 base template, in order. ``--no-notes`` and ``--no-renames``
+#: keep the output to the object itself; the revision is the only append.
+GIT_SHOW_BASE_ARGV: Final[tuple[str, ...]] = (
+    *GIT_GLOBAL_ARGV,
+    "show",
+    "--no-ext-diff",
+    "--no-textconv",
+    "--no-color",
+    "--no-notes",
+    "--no-renames",
+)
+
+#: ``stdin`` is a devnull handle; the child can never consume a pipe.
+GIT_SHOW_STDIN: Final = GIT_STDIN
+
+#: Per-tool limits; the same output cap and timeout as the rest of the family.
+GIT_SHOW_LIMITS: Final[Mapping[str, int]] = MappingProxyType(
+    {"max_output_bytes": 262144, "timeout_seconds": 10}
+)
+
+#: Declared ``returns`` schema for the catalog entry.
+GIT_SHOW_RETURNS: Final[Mapping[str, Any]] = {
+    "type": "object",
+    "description": "The contents or commit display of one git object.",
+    "required": ["repo_path", "revision", "text", "bytes", "lines", "truncated"],
+    "additionalProperties": False,
+    "properties": {
+        "repo_path": {
+            "type": "string",
+            "description": "Validated repository working tree the child ran in.",
+        },
+        "revision": {
+            "type": "string",
+            "description": "Validated revision whose object was shown.",
+        },
+        "text": {
+            "type": "string",
+            "description": "Output exactly as the sanitised child produced it.",
+        },
+        "bytes": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "Length of text in UTF-8 bytes.",
+        },
+        "lines": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "Number of lines in text.",
+        },
+        "truncated": {
+            "type": "boolean",
+            "description": "True when the output cap stopped the display.",
+        },
+    },
+}
+
+#: The catalog entry of plan §4.3. The revision is the only caller-derived
+#: element, appended after the fixed template.
+GIT_SHOW_TOOL: Final[Mapping[str, Any]] = {
+    "name": GIT_SHOW_TOOL_NAME,
+    "title": "Git object contents",
+    "category": "vcs",
+    "read_only": True,
+    "description": (
+        "Shows the contents or commit display of one git object with one fixed "
+        "read-only git show command. Never stages, commits, checks out, or runs a "
+        "hook, pager, external diff program, or text conversion filter."
+    ),
+    "exec": {
+        "kind": "argv",
+        "binary": GIT_BINARY,
+        "argv": list(GIT_SHOW_BASE_ARGV),
+        "cwd_slot": GIT_CWD_SLOT,
+        "env": dict(GIT_ENV),
+        "stdin": GIT_SHOW_STDIN,
+    },
+    "parameters": {
+        "type": "object",
+        "additionalProperties": False,
+        "required": ["repo_path", "revision"],
+        "properties": {
+            "repo_path": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 4096,
+                "x-validator": "sandboxed-path",
+                "description": "Repository working tree to inspect. Must not start with '-'.",
+            },
+            "revision": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 128,
+                "x-validator": "git-revision",
+                "description": (
+                    "Revision to show, e.g. HEAD, HEAD~2, a branch, a tag or a hex object name."
+                ),
+            },
+        },
+    },
+    "returns": dict(GIT_SHOW_RETURNS),
+    "limits": dict(GIT_SHOW_LIMITS),
+}
+
+
 def parse_git_log(stdout: str) -> tuple[list[dict[str, str]], int]:
     """Parse tab-separated ``git log`` output into records and an error count.
 
@@ -576,6 +697,22 @@ def render_git_diff_argv(
     return (*GIT_DIFF_BASE_ARGV, *appended)
 
 
+def render_git_show_argv(base: Sequence[str], *, revision: str) -> tuple[str, ...]:
+    """Return ``base`` plus the single positional revision of plan §4.3.
+
+    ``git show`` takes exactly one caller-derived element, and it is the last
+    one. :func:`_checked_revision` re-runs the ``git-revision`` validator, so a
+    revision that begins with ``-`` (or carries whitespace, a control
+    character, ``..``, ``:`` or a trailing ``/``) is refused here even if the
+    dispatch pipeline somehow let it through. That leading-dash refusal is
+    defence in depth: after the validator an option-shaped revision is already
+    impossible.
+    """
+    if tuple(base) != GIT_SHOW_BASE_ARGV:
+        raise ExecutionError(ErrorCode.E_INTERNAL, reason="argv_template_mismatch")
+    return (*GIT_SHOW_BASE_ARGV, _checked_revision(revision))
+
+
 def require_git_diff_tool(tool: CatalogTool) -> None:
     """Refuse a tool that no longer carries the plan's fixed read-only template.
 
@@ -599,6 +736,36 @@ def require_git_diff_tool(tool: CatalogTool) -> None:
     if tool.binary != GIT_BINARY:
         raise ExecutionError(ErrorCode.E_INTERNAL, reason="git_binary_mismatch")
     if tuple(tool.argv) != GIT_DIFF_BASE_ARGV:
+        raise ExecutionError(ErrorCode.E_INTERNAL, reason="git_argv_mismatch")
+    if tool.cwd_slot != GIT_CWD_SLOT:
+        raise ExecutionError(ErrorCode.E_INTERNAL, reason="git_cwd_slot_mismatch")
+    if dict(tool.env) != dict(GIT_ENV):
+        raise ExecutionError(ErrorCode.E_INTERNAL, reason="git_env_mismatch")
+
+
+def require_git_show_tool(tool: CatalogTool) -> None:
+    """Refuse a tool that no longer carries the plan's fixed read-only template.
+
+    The loader and linter already enforce this shape; re-checking here means a
+    catalog object mutated *after* load still cannot make this runner execute a
+    different program, a different subcommand, or run the child in a directory
+    the caller chose outside ``repo_path`` (v1.1 plan §6, D5).
+    """
+    if tool.name != GIT_SHOW_TOOL_NAME:
+        raise ExecutionError(
+            ErrorCode.E_INTERNAL,
+            reason="git_show_tool_name_mismatch",
+            detail=tool.name,
+        )
+    if tool.exec_kind != "argv":
+        raise ExecutionError(
+            ErrorCode.E_INTERNAL,
+            reason="git_show_not_argv",
+            detail=tool.exec_kind,
+        )
+    if tool.binary != GIT_BINARY:
+        raise ExecutionError(ErrorCode.E_INTERNAL, reason="git_binary_mismatch")
+    if tuple(tool.argv) != GIT_SHOW_BASE_ARGV:
         raise ExecutionError(ErrorCode.E_INTERNAL, reason="git_argv_mismatch")
     if tool.cwd_slot != GIT_CWD_SLOT:
         raise ExecutionError(ErrorCode.E_INTERNAL, reason="git_cwd_slot_mismatch")
@@ -752,6 +919,79 @@ class GitDiffRunner:
         )
 
 
+class GitShowRunner:
+    """``CommandRunner`` for ``git_show``: render, spawn once, return the text.
+
+    The default delegate is :class:`~read_tools.executor.BoundedCommandRunner`,
+    which enforces ``shell=False``, ``stdin=DEVNULL``, the ``cwd_slot``
+    directory, the explicit environment, incremental output caps and the
+    wall-clock timeout. A missing object (an unknown revision, a bad tag) makes
+    the child exit non-zero, which the bounded runner already turns into
+    ``E_UPSTREAM_FAILED`` with the sanitised stderr tail; this runner adds no
+    exit-code policy of its own.
+
+    Semantics kept outside the generic runner:
+
+    * the base template, binary, environment and ``cwd_slot`` are re-checked
+      before spawning (a mutated catalog is ``E_INTERNAL``);
+    * ``repo_path/.git`` must exist (directory or worktree *file*); otherwise
+      the call is ``E_NOT_FOUND`` ``reason: not_a_repository``;
+    * ``revision`` is required and is the only append, produced by
+      :func:`render_git_show_argv`;
+    * the raw ``{"stdout", "stderr"}`` result becomes the declared payload.
+    """
+
+    __slots__ = ("_delegate",)
+
+    def __init__(self, delegate: CommandRunner | None = None) -> None:
+        """Bind the runner used for the child process."""
+        if delegate is not None and not callable(getattr(delegate, "run", None)):
+            raise TypeError("delegate must provide a callable run()")
+        self._delegate = delegate if delegate is not None else BoundedCommandRunner()
+
+    def run(self, tool: CatalogTool, context: DispatchContext) -> HandlerResult:
+        """Execute one fixed ``git show`` and return the object text."""
+        require_git_show_tool(tool)
+        repo_path = _repo_path_argument(context.arguments)
+        _require_repository(repo_path)
+        revision = _required_revision_argument(context.arguments)
+
+        rendered = replace(
+            tool,
+            argv=render_git_show_argv(tool.argv, revision=revision),
+            # Re-install the fixed spawn fields from module constants so a
+            # mutated catalog object cannot change what the child sees.
+            env=dict(GIT_ENV),
+            cwd_slot=GIT_CWD_SLOT,
+            stdin=GIT_STDIN,
+        )
+        raw = self._delegate.run(rendered, context)
+        result = _as_handler_result(raw)
+        data = result.data
+        if not isinstance(data, Mapping):
+            raise ExecutionError(ErrorCode.E_INTERNAL, reason="argv_result_not_mapping")
+        stdout = data.get("stdout")
+        if not isinstance(stdout, str):
+            raise ExecutionError(ErrorCode.E_INTERNAL, reason="argv_stdout_not_string")
+
+        payload: dict[str, object] = {
+            "repo_path": repo_path,
+            "revision": revision,
+            "text": stdout,
+            "bytes": len(stdout.encode("utf-8")),
+            "lines": _count_lines(stdout),
+            "truncated": result.truncated,
+        }
+        return HandlerResult(
+            data=payload,
+            truncated=result.truncated,
+            skipped=result.skipped,
+            errors=result.errors,
+            bytes_out=result.bytes_out,
+            exit_code=result.exit_code,
+        )
+
+
 def _repo_path_argument(arguments: Mapping[str, Any]) -> str:
     """Return the validated ``repo_path`` the dispatch pipeline handed us."""
     value = arguments.get(GIT_CWD_SLOT)
@@ -801,6 +1041,18 @@ def _revision_argument(arguments: Mapping[str, Any]) -> str:
     value = arguments.get("revision")
     if value is None:
         return "HEAD"
+    return _checked_revision(value)
+
+
+def _required_revision_argument(arguments: Mapping[str, Any]) -> str:
+    """Return the required revision; ``git_show`` has no default (plan §4.3)."""
+    value = arguments.get("revision")
+    if value is None:
+        raise ExecutionError(
+            ErrorCode.E_INVALID_ARGUMENT,
+            reason="revision_missing",
+            detail="revision",
+        )
     return _checked_revision(value)
 
 

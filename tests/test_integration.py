@@ -38,7 +38,7 @@ from typing import Any, Final
 import pytest
 from jsonschema import Draft202012Validator
 
-from read_tools.argv.git import GIT_DIFF_TOOL_NAME, GIT_LOG_TOOL_NAME
+from read_tools.argv.git import GIT_DIFF_TOOL_NAME, GIT_LOG_TOOL_NAME, GIT_SHOW_TOOL_NAME
 from read_tools.catalog import Catalog, CatalogTool, load_catalog
 from read_tools.cli import CatalogCommandRunner, build_registry
 from read_tools.envelope import Envelope, ErrorCode
@@ -109,6 +109,15 @@ GIT_DIFF_STDOUT: Final = (
     "+alpha beta\n"
 )
 
+#: Recorded ``git show`` output: a commit display of the fixture's HEAD.
+GIT_SHOW_STDOUT: Final = (
+    "commit " + "3" * 40 + "\n"
+    "Author: read-tools <read-tools@example.invalid>\n"
+    "Date:   Tue Jan 3 00:00:00 2023 +0000\n"
+    "\n"
+    "    third commit\n"
+)
+
 #: Synthetic filesystem statistics keep ``disk_usage`` byte-for-byte repeatable.
 STATVFS_RESULT: Final = os.statvfs_result((4096, 4096, 1000, 250, 200, 5000, 4000, 3900, 0, 255))
 
@@ -158,8 +167,20 @@ def git_diff_call(repo: Path) -> dict[str, Any]:
     return {"repo_path": str(repo), "staged": False, "path": "first.txt"}
 
 
+def git_show_call(repo: Path) -> dict[str, Any]:
+    """Return a representative ``git_show`` call for a generated working tree."""
+    return {"repo_path": str(repo), "revision": "HEAD"}
+
+
 TOOL_NAMES: Final[tuple[str, ...]] = tuple(
-    sorted((*representative_calls(), GIT_LOG_TOOL_NAME, GIT_DIFF_TOOL_NAME))
+    sorted(
+        (
+            *representative_calls(),
+            GIT_LOG_TOOL_NAME,
+            GIT_DIFF_TOOL_NAME,
+            GIT_SHOW_TOOL_NAME,
+        )
+    )
 )
 
 
@@ -226,7 +247,9 @@ class RecordedCommandRunner:
             stdout = GIT_LOG_STDOUT
         elif tool.name == GIT_DIFF_TOOL_NAME:
             stdout = GIT_DIFF_STDOUT
-        else:  # pragma: no cover - the shipped catalog has exactly four argv tools
+        elif tool.name == GIT_SHOW_TOOL_NAME:
+            stdout = GIT_SHOW_STDOUT
+        else:  # pragma: no cover - the shipped catalog has exactly five argv tools
             raise AssertionError(f"unexpected argv tool {tool.name!r}")
         return HandlerResult(
             data={"stdout": stdout, "stderr": ""},
@@ -289,6 +312,7 @@ def calls(tmp_path: Path) -> dict[str, dict[str, Any]]:
         **representative_calls(),
         GIT_LOG_TOOL_NAME: git_log_call(repo),
         GIT_DIFF_TOOL_NAME: git_diff_call(repo),
+        GIT_SHOW_TOOL_NAME: git_show_call(repo),
     }
 
 
@@ -354,7 +378,7 @@ def test_the_matrix_covers_exactly_the_shipped_catalog(
 ) -> None:
     """The integration matrix names every shipped tool, and nothing else."""
     assert set(calls) == set(catalog.tool_names)
-    assert len(TOOL_NAMES) == 18
+    assert len(TOOL_NAMES) == 19
     for tool in catalog.tools:
         assert tool.read_only is True
         assert tool.returns is not None

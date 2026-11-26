@@ -1899,6 +1899,111 @@
         "max_output_bytes": 262144,
         "timeout_seconds": 10
       }
+    },
+    {
+      "name": "git_show",
+      "title": "Git object contents",
+      "category": "vcs",
+      "read_only": true,
+      "description": "Shows the contents or commit display of one git object with one fixed read-only git show command. Never stages, commits, checks out, or runs a hook, pager, external diff program, or text conversion filter.",
+      "exec": {
+        "kind": "argv",
+        "binary": "git",
+        "argv": [
+          "--no-pager",
+          "--no-optional-locks",
+          "-c",
+          "core.fsmonitor=false",
+          "show",
+          "--no-ext-diff",
+          "--no-textconv",
+          "--no-color",
+          "--no-notes",
+          "--no-renames"
+        ],
+        "cwd_slot": "repo_path",
+        "env": {
+          "PATH": "/usr/bin:/usr/sbin",
+          "LC_ALL": "C",
+          "GIT_CONFIG_GLOBAL": "/dev/null",
+          "GIT_CONFIG_NOSYSTEM": "1",
+          "GIT_ATTR_NOSYSTEM": "1",
+          "GIT_OPTIONAL_LOCKS": "0",
+          "GIT_TERMINAL_PROMPT": "0",
+          "GIT_PAGER": "cat",
+          "TERM": "dumb"
+        },
+        "stdin": "devnull"
+      },
+      "parameters": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "repo_path",
+          "revision"
+        ],
+        "properties": {
+          "repo_path": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 4096,
+            "x-validator": "sandboxed-path",
+            "description": "Repository working tree to inspect. Must not start with '-'."
+          },
+          "revision": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 128,
+            "x-validator": "git-revision",
+            "description": "Revision to show, e.g. HEAD, HEAD~2, a branch, a tag or a hex object name."
+          }
+        }
+      },
+      "returns": {
+        "type": "object",
+        "description": "The contents or commit display of one git object.",
+        "required": [
+          "repo_path",
+          "revision",
+          "text",
+          "bytes",
+          "lines",
+          "truncated"
+        ],
+        "additionalProperties": false,
+        "properties": {
+          "repo_path": {
+            "type": "string",
+            "description": "Validated repository working tree the child ran in."
+          },
+          "revision": {
+            "type": "string",
+            "description": "Validated revision whose object was shown."
+          },
+          "text": {
+            "type": "string",
+            "description": "Output exactly as the sanitised child produced it."
+          },
+          "bytes": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "Length of text in UTF-8 bytes."
+          },
+          "lines": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "Number of lines in text."
+          },
+          "truncated": {
+            "type": "boolean",
+            "description": "True when the output cap stopped the display."
+          }
+        }
+      },
+      "limits": {
+        "max_output_bytes": 262144,
+        "timeout_seconds": 10
+      }
     }
   ]
 }

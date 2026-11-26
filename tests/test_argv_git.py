@@ -68,13 +68,22 @@ from read_tools.argv.git import (
     GIT_LOG_STDIN,
     GIT_LOG_TOOL,
     GIT_LOG_TOOL_NAME,
+    GIT_SHOW_BASE_ARGV,
+    GIT_SHOW_LIMITS,
+    GIT_SHOW_RETURNS,
+    GIT_SHOW_STDIN,
+    GIT_SHOW_TOOL,
+    GIT_SHOW_TOOL_NAME,
     GitDiffRunner,
     GitLogRunner,
+    GitShowRunner,
     parse_git_log,
     render_git_diff_argv,
     render_git_log_argv,
+    render_git_show_argv,
     require_git_diff_tool,
     require_git_log_tool,
+    require_git_show_tool,
 )
 from read_tools.catalog import Catalog, CatalogTool
 from read_tools.cli import CatalogCommandRunner
@@ -187,6 +196,24 @@ def make_diff_document() -> dict[str, Any]:
 def make_diff_catalog() -> Catalog:
     """Load the one-tool diff document through the real loader and linter."""
     return Catalog.from_document(make_diff_document(), expected_tool_count=1)
+
+
+def make_show_tool() -> CatalogTool:
+    """Return the shipped ``git_show`` entry as an executor-facing tool."""
+    return CatalogTool.from_mapping(GIT_SHOW_TOOL)
+
+
+def make_show_document() -> dict[str, Any]:
+    """Return a one-tool catalog document around the shipped show entry."""
+    document = make_document()
+    document["catalog"] = {**document["catalog"], "description": "Test catalog for git_show."}
+    document["tools"] = [copy.deepcopy(dict(GIT_SHOW_TOOL))]
+    return document
+
+
+def make_show_catalog() -> Catalog:
+    """Load the one-tool show document through the real loader and linter."""
+    return Catalog.from_document(make_show_document(), expected_tool_count=1)
 
 
 def make_context(
@@ -1491,3 +1518,496 @@ def test_the_router_keeps_the_log_and_diff_runners_apart(tmp_path: Path) -> None
     assert log_result.data["count"] == 3
     assert diff_result.data["text"] == GOLDEN_STDOUT
     assert log_result.data["commits"] != diff_result.data["text"]
+
+
+# ---------------------------------------------------------------------------
+# git_show: catalog entry, environment and template (v1.1 plan §4.3)
+# ---------------------------------------------------------------------------
+
+
+def test_the_show_entry_pins_the_plan_template_and_safe_spawn_options() -> None:
+    """The entry is the §4.3 template: fixed binary, ``cwd_slot``, no slots."""
+    execution = GIT_SHOW_TOOL["exec"]
+
+    assert GIT_SHOW_TOOL["name"] == GIT_SHOW_TOOL_NAME == "git_show"
+    assert GIT_SHOW_TOOL["read_only"] is True
+    assert GIT_SHOW_TOOL["category"] == "vcs"
+    assert execution["kind"] == "argv"
+    assert execution["binary"] == GIT_BINARY == "git"
+    assert tuple(execution["argv"]) == GIT_SHOW_BASE_ARGV
+    assert "slots" not in execution
+    assert execution["cwd_slot"] == GIT_CWD_SLOT == "repo_path"
+    assert "cwd" not in execution, "cwd and cwd_slot are mutually exclusive"
+    assert execution["stdin"] == GIT_SHOW_STDIN == "devnull"
+    assert GIT_SHOW_TOOL["limits"] == dict(GIT_SHOW_LIMITS)
+
+
+def test_the_show_template_is_exactly_the_plan_tokens_in_order() -> None:
+    """The base template is byte-identical to plan §4.3, in order."""
+    assert GIT_SHOW_BASE_ARGV == (
+        "--no-pager",
+        "--no-optional-locks",
+        "-c",
+        "core.fsmonitor=false",
+        "show",
+        "--no-ext-diff",
+        "--no-textconv",
+        "--no-color",
+        "--no-notes",
+        "--no-renames",
+    )
+    assert GIT_SHOW_BASE_ARGV[: len(GIT_GLOBAL_ARGV)] == GIT_GLOBAL_ARGV
+
+
+def test_the_show_template_has_no_slot_placeholder_and_no_write_verb() -> None:
+    """No caller value is a slot, and no write verb is reachable through it."""
+    write_verbs = {
+        "add",
+        "commit",
+        "checkout",
+        "switch",
+        "restore",
+        "reset",
+        "clean",
+        "fetch",
+        "pull",
+        "push",
+        "merge",
+        "rebase",
+        "cherry-pick",
+        "apply",
+        "am",
+        "gc",
+        "prune",
+        "repack",
+        "update-index",
+        "config",
+        "status",
+    }
+    assert all("{" not in item and "}" not in item for item in GIT_SHOW_BASE_ARGV)
+    assert write_verbs.isdisjoint(GIT_SHOW_BASE_ARGV)
+    assert GIT_SHOW_BASE_ARGV.count("show") == 1
+    assert "--" not in GIT_SHOW_BASE_ARGV, "the revision is the only positional element"
+
+
+def test_the_show_child_environment_is_the_git_plan_list() -> None:
+    """The show entry repeats §7.1 verbatim; the child env is not additive."""
+    assert GIT_SHOW_TOOL["exec"]["env"] == dict(GIT_ENV)
+
+
+def test_the_show_entry_is_schema_valid_and_linter_clean() -> None:
+    """The catalog can carry this entry unchanged (plan §5.6, §5.7)."""
+    document = make_show_document()
+    schema = json.loads(SCHEMA_PATH.read_text(encoding="utf-8"))
+
+    Draft202012Validator(schema).validate(document)
+    assert lint_catalog(document, expected_tool_count=1) == []
+
+
+def test_the_show_loader_keeps_every_template_field_verbatim() -> None:
+    """Loading performs no rewrite of argv, env, ``cwd_slot`` or limits."""
+    tool = make_show_catalog().tool(GIT_SHOW_TOOL_NAME)
+
+    assert tool is not None
+    assert tool.exec_kind == "argv"
+    assert tool.binary == GIT_BINARY
+    assert tool.argv == GIT_SHOW_BASE_ARGV
+    assert tool.slots == {}
+    assert tool.env == GIT_ENV
+    assert tool.cwd is None
+    assert tool.cwd_slot == GIT_CWD_SLOT
+    assert tool.stdin == GIT_SHOW_STDIN
+    assert tool.limits == GIT_SHOW_LIMITS
+
+
+def test_the_show_parameters_require_a_validated_revision() -> None:
+    """``revision`` is required and has no default; ``repo_path`` is validated."""
+    parameters = GIT_SHOW_TOOL["parameters"]
+    properties = parameters["properties"]
+
+    assert parameters["required"] == ["repo_path", "revision"]
+    assert properties["repo_path"]["x-validator"] == "sandboxed-path"
+    assert properties["revision"]["x-validator"] == "git-revision"
+    assert "default" not in properties["revision"], "show needs an explicit revision"
+
+
+def test_the_show_returns_schema_accepts_a_full_payload() -> None:
+    """The declared returns describe text/bytes/lines and nothing else."""
+    assert GIT_SHOW_RETURNS["required"] == [
+        "repo_path",
+        "revision",
+        "text",
+        "bytes",
+        "lines",
+        "truncated",
+    ]
+    validator = Draft202012Validator(GIT_SHOW_RETURNS)
+    payload = {
+        "repo_path": "/tmp/repo",
+        "revision": "HEAD",
+        "text": "commit abc\n",
+        "bytes": 11,
+        "lines": 1,
+        "truncated": False,
+    }
+    assert list(validator.iter_errors(payload)) == []
+
+
+# ---------------------------------------------------------------------------
+# git_show: rendering the single positional revision
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "revision",
+    ["HEAD", "HEAD~2", "HEAD^2", "@", "main", "v1.0.0", "abc1234", "feature/x-1"],
+)
+def test_the_rendered_show_argv_is_the_base_plus_one_positional(revision: str) -> None:
+    """Valid revision forms are appended as exactly one positional element."""
+    rendered = render_git_show_argv(GIT_SHOW_BASE_ARGV, revision=revision)
+
+    assert rendered == (*GIT_SHOW_BASE_ARGV, revision)
+    assert rendered[: len(GIT_SHOW_BASE_ARGV)] == GIT_SHOW_BASE_ARGV
+    assert rendered == (*GIT_SHOW_TOOL["exec"]["argv"], revision)
+
+
+@pytest.mark.parametrize(
+    "revision",
+    ["", None, 3, "-n1", "--all", "--output=/tmp/leak", "HEAD\n--all", "HEAD --all"],
+)
+def test_an_option_shaped_or_missing_show_revision_is_refused(
+    revision: object,
+) -> None:
+    """A leading ``-`` never reaches the child, even as defence in depth."""
+    with pytest.raises(ExecutionError) as caught:
+        render_git_show_argv(GIT_SHOW_BASE_ARGV, revision=cast(Any, revision))
+
+    assert caught.value.code is ErrorCode.E_INVALID_ARGUMENT
+    assert caught.value.reason in {"revision_missing", "revision_invalid"}
+
+
+@pytest.mark.parametrize(
+    "base",
+    [
+        (*GIT_SHOW_BASE_ARGV, "--stat"),
+        ("show",),
+        tuple(item for item in GIT_SHOW_BASE_ARGV if item != "show"),
+        (*GIT_GLOBAL_ARGV, "log"),
+        (*GIT_SHOW_BASE_ARGV, "--notes"),
+    ],
+)
+def test_a_rewritten_show_base_is_refused_by_the_renderer(base: tuple[str, ...]) -> None:
+    """A different subcommand cannot be expressed through the render path."""
+    with pytest.raises(ExecutionError) as caught:
+        render_git_show_argv(base, revision="HEAD")
+
+    assert caught.value.code is ErrorCode.E_INTERNAL
+    assert caught.value.reason == "argv_template_mismatch"
+
+
+# ---------------------------------------------------------------------------
+# git_show: runner
+# ---------------------------------------------------------------------------
+
+
+def test_the_show_runner_returns_the_declared_payload(tmp_path: Path) -> None:
+    """The child's raw stdout becomes ``text``/``bytes``/``lines`` verbatim."""
+    repo = fake_repo(tmp_path / "repo")
+    stdout = "commit abc\n\n    subject\n"
+    delegate = FakeRunner(
+        HandlerResult(
+            data={"stdout": stdout, "stderr": ""},
+            exit_code=0,
+            bytes_out=len(stdout.encode()),
+            skipped=2,
+        )
+    )
+
+    result = GitShowRunner(delegate).run(
+        make_show_tool(),
+        make_context(
+            {"repo_path": str(repo), "revision": "HEAD~1"},
+            tool=GIT_SHOW_TOOL_NAME,
+        ),
+    )
+
+    assert result.data == {
+        "repo_path": str(repo),
+        "revision": "HEAD~1",
+        "text": stdout,
+        "bytes": len(stdout.encode()),
+        "lines": 3,
+        "truncated": False,
+    }
+    assert result.exit_code == 0
+    assert result.skipped == 2
+    assert delegate.calls[0][0].argv == (*GIT_SHOW_BASE_ARGV, "HEAD~1")
+
+
+def test_the_show_runner_requires_a_revision_before_spawning(tmp_path: Path) -> None:
+    """``revision`` has no default: an absent one is a caller error."""
+    repo = fake_repo(tmp_path / "repo")
+    delegate = FakeRunner({"stdout": "", "stderr": ""})
+
+    with pytest.raises(ExecutionError) as caught:
+        GitShowRunner(delegate).run(
+            make_show_tool(),
+            make_context({"repo_path": str(repo)}, tool=GIT_SHOW_TOOL_NAME),
+        )
+
+    assert caught.value.code is ErrorCode.E_INVALID_ARGUMENT
+    assert caught.value.reason == "revision_missing"
+    assert delegate.calls == []
+
+
+def test_the_show_runner_propagates_truncation(tmp_path: Path) -> None:
+    """Truncation is reported both as a counter and in the payload."""
+    repo = fake_repo(tmp_path / "repo")
+    delegate = FakeRunner(
+        HandlerResult(data={"stdout": "commit abc\n", "stderr": ""}, truncated=True)
+    )
+
+    result = GitShowRunner(delegate).run(
+        make_show_tool(),
+        make_context({"repo_path": str(repo), "revision": "HEAD"}, tool=GIT_SHOW_TOOL_NAME),
+    )
+
+    assert result.truncated is True
+    assert result.data["truncated"] is True
+
+
+@pytest.mark.parametrize(
+    ("arguments", "reason"),
+    [
+        ({"repo_path": 1}, "argument_not_string"),
+        ({"revision": ""}, "revision_missing"),
+        ({"revision": 3}, "revision_missing"),
+        ({"revision": "--all"}, "revision_invalid"),
+        ({"revision": "HEAD:path"}, "revision_invalid"),
+    ],
+)
+def test_the_show_runner_re_checks_its_arguments_before_spawning(
+    tmp_path: Path,
+    arguments: dict[str, Any],
+    reason: str,
+) -> None:
+    """A context mutated after validation cannot widen the single append."""
+    repo = fake_repo(tmp_path / "repo")
+    delegate = FakeRunner({"stdout": "", "stderr": ""})
+    supplied = {"repo_path": str(repo), "revision": "HEAD", **arguments}
+
+    with pytest.raises(ExecutionError) as caught:
+        GitShowRunner(delegate).run(
+            make_show_tool(),
+            make_context(supplied, tool=GIT_SHOW_TOOL_NAME),
+        )
+
+    assert caught.value.code is ErrorCode.E_INVALID_ARGUMENT
+    assert caught.value.reason == reason
+    assert delegate.calls == []
+
+
+@pytest.mark.parametrize(
+    ("changes", "reason"),
+    [
+        ({"name": "git_diff"}, "git_show_tool_name_mismatch"),
+        ({"exec_kind": "native"}, "git_show_not_argv"),
+        ({"binary": "systemctl"}, "git_binary_mismatch"),
+        ({"argv": (*GIT_SHOW_BASE_ARGV, "--stat")}, "git_argv_mismatch"),
+        ({"argv": (*GIT_GLOBAL_ARGV, "log")}, "git_argv_mismatch"),
+        ({"cwd_slot": None}, "git_cwd_slot_mismatch"),
+        ({"env": {}}, "git_env_mismatch"),
+    ],
+)
+def test_the_show_runner_refuses_a_catalog_tool_mutated_after_load(
+    tmp_path: Path,
+    changes: dict[str, Any],
+    reason: str,
+) -> None:
+    """A rewritten template is refused before anything is spawned (plan §6)."""
+    repo = fake_repo(tmp_path / "repo")
+    tool = replace(make_show_tool(), **changes)
+    delegate = FakeRunner({"stdout": "", "stderr": ""})
+
+    with pytest.raises(ExecutionError) as caught:
+        GitShowRunner(delegate).run(
+            tool,
+            make_context({"repo_path": str(repo), "revision": "HEAD"}, tool=GIT_SHOW_TOOL_NAME),
+        )
+
+    assert caught.value.code is ErrorCode.E_INTERNAL
+    assert caught.value.reason == reason
+    assert delegate.calls == []
+
+
+def test_require_git_show_tool_accepts_the_shipped_entry() -> None:
+    """The re-check is not vacuous: the shipped tool passes it."""
+    require_git_show_tool(make_show_tool())
+
+
+def test_a_directory_without_dot_git_is_not_a_repository_for_show(tmp_path: Path) -> None:
+    """Upward discovery is prevented: no ``.git`` here means ``E_NOT_FOUND``."""
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    delegate = FakeRunner({"stdout": "", "stderr": ""})
+
+    with pytest.raises(ExecutionError) as caught:
+        GitShowRunner(delegate).run(
+            make_show_tool(),
+            make_context({"repo_path": str(repo), "revision": "HEAD"}, tool=GIT_SHOW_TOOL_NAME),
+        )
+
+    assert caught.value.code is ErrorCode.E_NOT_FOUND
+    assert caught.value.reason == "not_a_repository"
+    assert delegate.calls == []
+
+
+# ---------------------------------------------------------------------------
+# git_show: real spawn contract against a private copy of the fixture repo
+# ---------------------------------------------------------------------------
+
+
+def _rev_parse(repo: Path, *arguments: str) -> str:
+    """Return a git revision name resolved inside the test's repository."""
+    completed = subprocess.run(
+        [_child_git(), "rev-parse", *arguments],
+        cwd=str(repo),
+        env=dict(GIT_ENV),
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert completed.returncode == 0, completed.stderr
+    return completed.stdout.strip()
+
+
+def test_the_show_real_spawn_uses_the_template_and_safe_popen_surface(
+    fresh_git_repo: Path,
+) -> None:
+    """List argv, ``cwd`` = repo, template env, devnull stdin, ``shell=False``."""
+    executable = _child_git()
+    popen = RecordingPopen()
+    delegate = BoundedCommandRunner(popen=popen)
+    context = make_context(
+        {"repo_path": str(fresh_git_repo), "revision": "HEAD"},
+        roots=(str(fresh_git_repo),),
+        tool=GIT_SHOW_TOOL_NAME,
+    )
+
+    result = GitShowRunner(delegate).run(make_show_tool(), context)
+
+    args, kwargs = popen.calls[0]
+    assert args[0] == [*GIT_SHOW_BASE_ARGV, "HEAD"]
+    assert isinstance(args[0], list)
+    assert kwargs["executable"] == executable
+    assert kwargs["shell"] is False
+    assert kwargs["stdin"] is subprocess.DEVNULL
+    assert kwargs["cwd"] == str(fresh_git_repo)
+    assert kwargs["env"] == dict(GIT_ENV)
+    assert kwargs["start_new_session"] is True
+    assert kwargs["close_fds"] is True
+
+    text = cast(str, result.data["text"])
+    assert result.exit_code == 0
+    assert result.data["revision"] == "HEAD"
+    assert text.startswith("commit ")
+    assert "third commit" in text
+    assert result.data["bytes"] == len(text.encode("utf-8"))
+    assert result.data["lines"] == len(text.splitlines())
+
+
+@pytest.mark.parametrize("form", ["HEAD~2", "tag", "sha"])
+def test_the_show_real_spawn_accepts_every_revision_form(
+    fresh_git_repo: Path,
+    form: str,
+) -> None:
+    """A relative revision, a tag and a hex object name all resolve."""
+    if form == "tag":
+        completed = subprocess.run(
+            [_child_git(), "tag", "v1"],
+            cwd=str(fresh_git_repo),
+            env=dict(GIT_ENV),
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert completed.returncode == 0, completed.stderr
+        revision, subject = "v1", "third commit"
+    elif form == "sha":
+        revision, subject = _rev_parse(fresh_git_repo, "HEAD"), "third commit"
+    else:
+        revision, subject = "HEAD~2", "first commit"
+
+    result = GitShowRunner(BoundedCommandRunner()).run(
+        make_show_tool(),
+        make_context(
+            {"repo_path": str(fresh_git_repo), "revision": revision},
+            roots=(str(fresh_git_repo),),
+            tool=GIT_SHOW_TOOL_NAME,
+        ),
+    )
+
+    text = cast(str, result.data["text"])
+    assert result.data["revision"] == revision
+    assert subject in text
+    assert result.data["lines"] == len(text.splitlines())
+
+
+def test_a_missing_object_is_e_upstream_failed(fresh_git_repo: Path) -> None:
+    """An unknown revision exits non-zero, which the bounded runner maps."""
+    with pytest.raises(ExecutionError) as caught:
+        GitShowRunner(BoundedCommandRunner()).run(
+            make_show_tool(),
+            make_context(
+                {"repo_path": str(fresh_git_repo), "revision": "doesnotexist"},
+                roots=(str(fresh_git_repo),),
+                tool=GIT_SHOW_TOOL_NAME,
+            ),
+        )
+
+    assert caught.value.code is ErrorCode.E_UPSTREAM_FAILED
+    details = caught.value.details
+    assert details is not None
+    assert details.get("exit_code") not in (0, None)
+
+
+def test_the_show_real_spawn_never_writes_the_index(fresh_git_repo: Path) -> None:
+    """``git show`` reads objects only; the index metadata is untouched."""
+    index = fresh_git_repo / ".git" / "index"
+    before_stat = os.lstat(index)
+    before = (before_stat.st_mtime_ns, before_stat.st_size, before_stat.st_ino)
+
+    GitShowRunner(BoundedCommandRunner()).run(
+        make_show_tool(),
+        make_context(
+            {"repo_path": str(fresh_git_repo), "revision": "HEAD"},
+            roots=(str(fresh_git_repo),),
+            tool=GIT_SHOW_TOOL_NAME,
+        ),
+    )
+
+    after_stat = os.lstat(index)
+    assert (after_stat.st_mtime_ns, after_stat.st_size, after_stat.st_ino) == before
+
+
+# ---------------------------------------------------------------------------
+# CLI routing: git_show
+# ---------------------------------------------------------------------------
+
+
+def test_the_cli_router_sends_git_show_to_the_git_runner(tmp_path: Path) -> None:
+    """``CatalogCommandRunner`` wraps a show instead of returning raw stdout."""
+    repo = fake_repo(tmp_path / "repo")
+    delegate = FakeRunner({"stdout": "commit abc\n", "stderr": ""})
+
+    result = CatalogCommandRunner(delegate).run(
+        make_show_tool(),
+        make_context(
+            {"repo_path": str(repo), "revision": "HEAD"},
+            tool=GIT_SHOW_TOOL_NAME,
+        ),
+    )
+
+    assert isinstance(result, HandlerResult)
+    assert result.data["text"] == "commit abc\n"
+    assert delegate.calls[0][0].argv == (*GIT_SHOW_BASE_ARGV, "HEAD")

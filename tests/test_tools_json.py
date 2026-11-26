@@ -41,6 +41,8 @@ from read_tools.argv.git import (
     GIT_DIFF_TOOL_NAME,
     GIT_LOG_TOOL,
     GIT_LOG_TOOL_NAME,
+    GIT_SHOW_TOOL,
+    GIT_SHOW_TOOL_NAME,
 )
 from read_tools.argv.packages import PACKAGE_LIST_TOOL, PACKAGE_LIST_TOOL_NAME
 from read_tools.argv.services import SERVICE_STATUS_TOOL, SERVICE_STATUS_TOOL_NAME
@@ -80,6 +82,7 @@ EXPECTED_TOOL_NAMES = (
     # Family 5 -- version control (v1.1 plan section 2.2)
     GIT_LOG_TOOL_NAME,
     GIT_DIFF_TOOL_NAME,
+    GIT_SHOW_TOOL_NAME,
 )
 
 #: The only argv tools of the shipped document, and the binaries they may run.
@@ -88,6 +91,7 @@ EXPECTED_ARGV_TOOLS = {
     PACKAGE_LIST_TOOL_NAME: "dpkg-query",
     GIT_LOG_TOOL_NAME: "git",
     GIT_DIFF_TOOL_NAME: "git",
+    GIT_SHOW_TOOL_NAME: "git",
 }
 
 #: Plan section 5.3's allowlist plus the v1.1 git entry; a bare name, never a path.
@@ -230,8 +234,8 @@ def test_catalog_loads_through_the_loader(catalog: Catalog) -> None:
 
 def test_exactly_the_expected_number_of_tools(catalog: Catalog) -> None:
     """The count is part of the contract, not an accident of the file."""
-    assert EXPECTED_TOOL_COUNT == 18
-    assert len(catalog.tools) == 18
+    assert EXPECTED_TOOL_COUNT == 19
+    assert len(catalog.tools) == 19
     assert len(catalog.tool_names) == len(set(catalog.tool_names))
 
 
@@ -345,6 +349,7 @@ def test_argv_entries_match_their_canonical_modules(document: dict[str, Any]) ->
         PACKAGE_LIST_TOOL_NAME: PACKAGE_LIST_TOOL,
         GIT_LOG_TOOL_NAME: GIT_LOG_TOOL,
         GIT_DIFF_TOOL_NAME: GIT_DIFF_TOOL,
+        GIT_SHOW_TOOL_NAME: GIT_SHOW_TOOL,
     }
     for name, expected in canonical.items():
         shipped = tool_named(document, name)
@@ -517,7 +522,7 @@ def test_every_tool_declares_a_valid_returns_contract(document: dict[str, Any]) 
 def test_openai_projection_has_one_function_per_tool(catalog: Catalog) -> None:
     """The model payload names every capability and leaks no exec detail."""
     projected = catalog.to_openai_tools()
-    assert len(projected) == 18
+    assert len(projected) == 19
     assert [entry["function"]["name"] for entry in projected] == list(EXPECTED_TOOL_NAMES)
     for entry in projected:
         assert set(entry) == {"type", "function"}
