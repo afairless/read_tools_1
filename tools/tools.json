@@ -1,0 +1,1648 @@
+{
+  "schema_version": "1.0.0",
+  "catalog": {
+    "name": "read_tools",
+    "description": "Read-only inspection tools for a local Linux system.",
+    "handler_registry": "read_tools",
+    "platforms": [
+      "linux"
+    ],
+    "notes": "No tool in this catalog modifies state. See policy."
+  },
+  "policy": {
+    "allowed_roots": [
+      "~",
+      "{cwd}",
+      "/etc",
+      "/usr/share",
+      "/opt",
+      "/proc",
+      "/usr/bin",
+      "/usr/sbin"
+    ],
+    "denied_paths": [
+      "**/.ssh/**",
+      "**/.gnupg/**",
+      "**/.aws/**",
+      "**/.config/gh/**",
+      "**/.mozilla/**",
+      "**/.config/google-chrome/**",
+      "**/.config/chromium/**",
+      "**/.kube/config",
+      "**/.docker/config.json",
+      "**/.netrc",
+      "**/.git-credentials",
+      "**/.npmrc",
+      "**/.pypirc",
+      "**/.env",
+      "/etc/shadow*",
+      "/etc/gshadow*",
+      "/etc/sudoers*",
+      "/etc/sudoers.d/**",
+      "/etc/ssl/private/**",
+      "**/*.pem",
+      "**/*.key",
+      "**/*.p12",
+      "**/*.pfx",
+      "**/id_rsa*",
+      "**/id_ed25519*",
+      "**/id_ecdsa*",
+      "/proc/**/environ",
+      "/proc/**/mem",
+      "/proc/**/fd/**",
+      "/proc/**/map_files/**",
+      "/proc/kcore",
+      "/proc/sysrq-trigger",
+      "/dev/**"
+    ],
+    "denied_env_patterns": [
+      "*KEY*",
+      "*TOKEN*",
+      "*SECRET*",
+      "*PASSW*",
+      "*CRED*",
+      "*SESSION*",
+      "*AUTH*",
+      "*PROXY*"
+    ],
+    "symlink_policy": "deny-any-component",
+    "require_regular_file_for_read": true,
+    "deny_when_running_as_root": true,
+    "child_env": {
+      "PATH": "/usr/bin:/usr/sbin",
+      "LC_ALL": "C"
+    },
+    "binary_allowlist": [
+      "systemctl",
+      "dpkg-query",
+      "rpm",
+      "pacman"
+    ],
+    "output_sanitize": {
+      "strip_control_chars": true
+    }
+  },
+  "limits_defaults": {
+    "max_output_bytes": 262144,
+    "max_input_bytes": 1048576,
+    "max_lines": 2000,
+    "max_entries": 1000,
+    "max_visited": 50000,
+    "max_depth": 8,
+    "max_matches": 500,
+    "deadline_seconds": 5,
+    "timeout_seconds": 15
+  },
+  "tools": [
+    {
+      "name": "read_file",
+      "title": "Read text file",
+      "category": "filesystem",
+      "read_only": true,
+      "description": "Returns at most limit lines of a UTF-8 text file starting at line offset.",
+      "exec": {
+        "kind": "native",
+        "handler": "filesystem.read_file"
+      },
+      "parameters": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "path"
+        ],
+        "properties": {
+          "path": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 4096,
+            "x-validator": "sandboxed-path",
+            "description": "Absolute or ~-relative path to a regular text file."
+          },
+          "offset": {
+            "type": "integer",
+            "minimum": 1,
+            "default": 1,
+            "x-validator": "bounded-int",
+            "description": "1-based first line to return."
+          },
+          "limit": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 2000,
+            "default": 200,
+            "x-validator": "bounded-int",
+            "description": "Maximum number of lines."
+          }
+        }
+      },
+      "returns": {
+        "type": "object",
+        "required": [
+          "path",
+          "lines",
+          "total_lines",
+          "truncated",
+          "content"
+        ],
+        "properties": {
+          "path": {
+            "type": "string"
+          },
+          "lines": {
+            "type": "integer"
+          },
+          "total_lines": {
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "truncated": {
+            "type": "boolean"
+          },
+          "content": {
+            "type": "string"
+          }
+        },
+        "additionalProperties": false
+      },
+      "limits": {
+        "max_output_bytes": 262144,
+        "max_input_bytes": 1048576,
+        "max_lines": 2000
+      }
+    },
+    {
+      "name": "list_directory",
+      "title": "List directory",
+      "category": "filesystem",
+      "read_only": true,
+      "description": "Lists a directory breadth-first with deterministic ordering.",
+      "exec": {
+        "kind": "native",
+        "handler": "filesystem.list_directory"
+      },
+      "parameters": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "path"
+        ],
+        "properties": {
+          "path": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 4096,
+            "x-validator": "sandboxed-path",
+            "description": "Absolute or ~-relative directory path."
+          },
+          "depth": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 8,
+            "default": 1,
+            "x-validator": "bounded-int",
+            "description": "Levels of entries to emit, root children = 1."
+          },
+          "include_hidden": {
+            "type": "boolean",
+            "default": false,
+            "description": "Include names beginning with a dot."
+          },
+          "limit": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 1000,
+            "default": 1000,
+            "x-validator": "bounded-int",
+            "description": "Maximum number of entries to emit."
+          },
+          "sort": {
+            "type": "string",
+            "enum": [
+              "name",
+              "mtime",
+              "size"
+            ],
+            "default": "name",
+            "x-validator": "enum-token",
+            "description": "Primary entry sort key."
+          },
+          "order": {
+            "type": "string",
+            "enum": [
+              "asc",
+              "desc"
+            ],
+            "default": "asc",
+            "x-validator": "enum-token",
+            "description": "Sort direction."
+          }
+        }
+      },
+      "returns": {
+        "type": "object",
+        "required": [
+          "path",
+          "entries",
+          "count",
+          "truncated"
+        ],
+        "properties": {
+          "path": {
+            "type": "string"
+          },
+          "entries": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "name": {
+                  "type": "string"
+                },
+                "path": {
+                  "type": "string"
+                },
+                "type": {
+                  "type": "string"
+                },
+                "size": {
+                  "type": "integer"
+                },
+                "mtime": {
+                  "type": "number"
+                },
+                "mode": {
+                  "type": "integer"
+                }
+              }
+            }
+          },
+          "count": {
+            "type": "integer"
+          },
+          "truncated": {
+            "type": "boolean"
+          }
+        },
+        "additionalProperties": false
+      },
+      "limits": {
+        "max_entries": 1000,
+        "max_depth": 8,
+        "max_visited": 50000
+      }
+    },
+    {
+      "name": "stat_path",
+      "title": "Stat path",
+      "category": "filesystem",
+      "read_only": true,
+      "description": "Returns lstat metadata for a path without following symlinks.",
+      "exec": {
+        "kind": "native",
+        "handler": "filesystem.stat_path"
+      },
+      "parameters": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "path"
+        ],
+        "properties": {
+          "path": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 4096,
+            "x-validator": "sandboxed-path",
+            "description": "Absolute or ~-relative path to describe."
+          },
+          "resolve_names": {
+            "type": "boolean",
+            "default": false,
+            "description": "Resolve owner and group names via NSS."
+          }
+        }
+      },
+      "returns": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "path",
+          "type",
+          "mode",
+          "size",
+          "uid",
+          "gid",
+          "user",
+          "group",
+          "mtime",
+          "ctime",
+          "atime",
+          "is_file",
+          "is_dir",
+          "is_symlink",
+          "is_fifo",
+          "is_socket",
+          "is_device"
+        ],
+        "properties": {
+          "path": {
+            "type": "string"
+          },
+          "type": {
+            "type": "string"
+          },
+          "mode": {
+            "type": "integer"
+          },
+          "size": {
+            "type": "integer"
+          },
+          "uid": {
+            "type": "integer"
+          },
+          "gid": {
+            "type": "integer"
+          },
+          "user": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "group": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "mtime": {
+            "type": "number"
+          },
+          "ctime": {
+            "type": "number"
+          },
+          "atime": {
+            "type": "number"
+          },
+          "is_file": {
+            "type": "boolean"
+          },
+          "is_dir": {
+            "type": "boolean"
+          },
+          "is_symlink": {
+            "type": "boolean"
+          },
+          "is_fifo": {
+            "type": "boolean"
+          },
+          "is_socket": {
+            "type": "boolean"
+          },
+          "is_device": {
+            "type": "boolean"
+          }
+        }
+      },
+      "limits": {
+        "max_output_bytes": 262144
+      }
+    },
+    {
+      "name": "read_structured_config",
+      "title": "Read structured config",
+      "category": "config",
+      "read_only": true,
+      "description": "Parses a JSON, TOML or INI document and returns it or a subtree.",
+      "exec": {
+        "kind": "native",
+        "handler": "config.read_structured_config"
+      },
+      "parameters": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "path",
+          "format"
+        ],
+        "properties": {
+          "path": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 4096,
+            "x-validator": "sandboxed-path",
+            "description": "Absolute or ~-relative path to a regular config file."
+          },
+          "format": {
+            "type": "string",
+            "enum": [
+              "json",
+              "toml",
+              "ini"
+            ],
+            "x-validator": "enum-token",
+            "description": "Document syntax: json, toml or ini."
+          },
+          "key": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 512,
+            "description": "Optional dotted path to the subtree of interest."
+          }
+        }
+      },
+      "returns": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "path",
+          "format",
+          "key",
+          "value"
+        ],
+        "properties": {
+          "path": {
+            "type": "string"
+          },
+          "format": {
+            "enum": [
+              "json",
+              "toml",
+              "ini"
+            ]
+          },
+          "key": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "value": {}
+        }
+      }
+    },
+    {
+      "name": "hash_file",
+      "title": "Hash file",
+      "category": "filesystem",
+      "read_only": true,
+      "description": "Returns the hex digest of a regular file, plus the number of bytes hashed and a complete flag.",
+      "exec": {
+        "kind": "native",
+        "handler": "filesystem.hash_file"
+      },
+      "parameters": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "path"
+        ],
+        "properties": {
+          "path": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 4096,
+            "x-validator": "sandboxed-path",
+            "description": "Absolute or ~-relative path to a regular file."
+          },
+          "algorithm": {
+            "type": "string",
+            "enum": [
+              "sha256",
+              "sha1",
+              "md5"
+            ],
+            "default": "sha256",
+            "x-validator": "enum-token",
+            "description": "Hash algorithm; defaults to sha256."
+          }
+        }
+      },
+      "returns": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "path",
+          "algorithm",
+          "digest",
+          "bytes_hashed",
+          "complete"
+        ],
+        "properties": {
+          "path": {
+            "type": "string"
+          },
+          "algorithm": {
+            "type": "string"
+          },
+          "digest": {
+            "type": "string"
+          },
+          "bytes_hashed": {
+            "type": "integer"
+          },
+          "complete": {
+            "type": "boolean"
+          }
+        }
+      },
+      "limits": {
+        "max_output_bytes": 262144,
+        "max_input_bytes": 1048576
+      }
+    },
+    {
+      "name": "find_paths",
+      "title": "Find paths",
+      "category": "search",
+      "read_only": true,
+      "description": "Finds entries under a root whose basename, relative path and kind match.",
+      "exec": {
+        "kind": "native",
+        "handler": "filesystem.find_paths"
+      },
+      "parameters": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "root",
+          "name_pattern"
+        ],
+        "properties": {
+          "root": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 4096,
+            "x-validator": "sandboxed-path",
+            "description": "Absolute or ~-relative directory to search."
+          },
+          "name_pattern": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 256,
+            "x-validator": "glob-pattern",
+            "description": "Glob matched against each entry's basename."
+          },
+          "path_pattern": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 256,
+            "x-validator": "glob-pattern",
+            "description": "Optional glob matched against the path relative to root."
+          },
+          "kind": {
+            "type": "string",
+            "enum": [
+              "file",
+              "dir",
+              "symlink",
+              "any"
+            ],
+            "default": "any",
+            "x-validator": "enum-token",
+            "description": "Restrict matches to files, directories or symlinks."
+          },
+          "max_depth": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 8,
+            "default": 8,
+            "x-validator": "bounded-int",
+            "description": "Directory recursion depth, root children = 1."
+          },
+          "include_hidden": {
+            "type": "boolean",
+            "default": false,
+            "description": "Include names beginning with a dot."
+          },
+          "limit": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 1000,
+            "default": 1000,
+            "x-validator": "bounded-int",
+            "description": "Maximum number of matches to return."
+          }
+        }
+      },
+      "returns": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "root",
+          "entries",
+          "count",
+          "truncated"
+        ],
+        "properties": {
+          "root": {
+            "type": "string"
+          },
+          "entries": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "name",
+                "path",
+                "relative_path",
+                "type",
+                "size",
+                "mtime",
+                "mode"
+              ],
+              "properties": {
+                "name": {
+                  "type": "string"
+                },
+                "path": {
+                  "type": "string"
+                },
+                "relative_path": {
+                  "type": "string"
+                },
+                "type": {
+                  "type": "string"
+                },
+                "size": {
+                  "type": "integer"
+                },
+                "mtime": {
+                  "type": "number"
+                },
+                "mode": {
+                  "type": "integer"
+                }
+              }
+            }
+          },
+          "count": {
+            "type": "integer"
+          },
+          "truncated": {
+            "type": "boolean"
+          }
+        }
+      },
+      "limits": {
+        "max_entries": 1000,
+        "max_visited": 50000,
+        "max_depth": 8,
+        "max_output_bytes": 262144
+      }
+    },
+    {
+      "name": "search_text",
+      "title": "Search text",
+      "category": "search",
+      "read_only": true,
+      "description": "Searches regular files under a root for a literal or regex query.",
+      "exec": {
+        "kind": "native",
+        "handler": "filesystem.search_text"
+      },
+      "parameters": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "root",
+          "files_pattern",
+          "query"
+        ],
+        "properties": {
+          "root": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 4096,
+            "x-validator": "sandboxed-path",
+            "description": "Absolute or ~-relative directory to search."
+          },
+          "files_pattern": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 256,
+            "x-validator": "glob-pattern",
+            "description": "Glob matched against each file's basename."
+          },
+          "query": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 256,
+            "x-validator": "query-string",
+            "description": "Literal text, or a regular expression when regex is true."
+          },
+          "regex": {
+            "type": "boolean",
+            "default": false,
+            "description": "Treat the query as a regular expression."
+          },
+          "case_sensitive": {
+            "type": "boolean",
+            "default": false,
+            "description": "Match case exactly instead of case-insensitively."
+          },
+          "context_lines": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 5,
+            "default": 0,
+            "x-validator": "bounded-int",
+            "description": "Neighbouring lines reported before and after each hit."
+          },
+          "max_matches": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 500,
+            "default": 500,
+            "x-validator": "bounded-int",
+            "description": "Maximum number of hits to report."
+          }
+        }
+      },
+      "returns": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "root",
+          "query",
+          "regex",
+          "case_sensitive",
+          "matches",
+          "count",
+          "files_searched",
+          "truncated"
+        ],
+        "properties": {
+          "root": {
+            "type": "string"
+          },
+          "query": {
+            "type": "string"
+          },
+          "regex": {
+            "type": "boolean"
+          },
+          "case_sensitive": {
+            "type": "boolean"
+          },
+          "matches": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "path",
+                "relative_path",
+                "line",
+                "column",
+                "match",
+                "text",
+                "before",
+                "after"
+              ],
+              "properties": {
+                "path": {
+                  "type": "string"
+                },
+                "relative_path": {
+                  "type": "string"
+                },
+                "line": {
+                  "type": "integer"
+                },
+                "column": {
+                  "type": "integer"
+                },
+                "match": {
+                  "type": "string"
+                },
+                "text": {
+                  "type": "string"
+                },
+                "before": {
+                  "type": "array",
+                  "items": {
+                    "type": "string"
+                  }
+                },
+                "after": {
+                  "type": "array",
+                  "items": {
+                    "type": "string"
+                  }
+                }
+              }
+            }
+          },
+          "count": {
+            "type": "integer"
+          },
+          "files_searched": {
+            "type": "integer"
+          },
+          "truncated": {
+            "type": "boolean"
+          }
+        }
+      },
+      "limits": {
+        "max_matches": 500,
+        "max_visited": 50000,
+        "max_depth": 8,
+        "max_input_bytes": 1048576,
+        "max_output_bytes": 262144
+      }
+    },
+    {
+      "name": "command_available",
+      "title": "Command available",
+      "category": "system",
+      "read_only": true,
+      "description": "Reports whether a program exists on the sandboxed child PATH.",
+      "exec": {
+        "kind": "native",
+        "handler": "system.command_available"
+      },
+      "parameters": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "name"
+        ],
+        "properties": {
+          "name": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 64,
+            "pattern": "^[A-Za-z0-9._+-]{1,64}$",
+            "description": "Bare program name, without a path or leading dash."
+          }
+        }
+      },
+      "returns": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "name",
+          "available",
+          "path",
+          "mode",
+          "size",
+          "elf"
+        ],
+        "properties": {
+          "name": {
+            "type": "string"
+          },
+          "available": {
+            "type": "boolean"
+          },
+          "path": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "mode": {
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "size": {
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "elf": {
+            "type": [
+              "object",
+              "null"
+            ],
+            "additionalProperties": false,
+            "required": [
+              "class",
+              "machine",
+              "interpreter"
+            ],
+            "properties": {
+              "class": {
+                "type": "string"
+              },
+              "machine": {
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "interpreter": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "name": "list_env_names",
+      "title": "List environment names",
+      "category": "config",
+      "read_only": true,
+      "description": "Lists sorted environment-variable names, never values.",
+      "exec": {
+        "kind": "native",
+        "handler": "config.list_env_names"
+      },
+      "parameters": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "prefix": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 128,
+            "pattern": "^[A-Za-z_][A-Za-z0-9_]*$",
+            "description": "Optional leading identifier the name must start with."
+          }
+        }
+      },
+      "returns": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "prefix",
+          "names"
+        ],
+        "properties": {
+          "prefix": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "names": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          }
+        }
+      }
+    },
+    {
+      "name": "read_env_var",
+      "title": "Read environment variable",
+      "category": "config",
+      "read_only": true,
+      "description": "Returns one exact environment variable, truncated at 4096 bytes.",
+      "exec": {
+        "kind": "native",
+        "handler": "config.read_env_var"
+      },
+      "parameters": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "name"
+        ],
+        "properties": {
+          "name": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 128,
+            "pattern": "^[A-Za-z_][A-Za-z0-9_]{0,127}$",
+            "x-validator": "env-name",
+            "description": "Exact variable name; denied patterns and _FILE are refused."
+          }
+        }
+      },
+      "returns": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "name",
+          "found",
+          "value",
+          "truncated"
+        ],
+        "properties": {
+          "name": {
+            "type": "string"
+          },
+          "found": {
+            "type": "boolean"
+          },
+          "value": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "truncated": {
+            "type": "boolean"
+          }
+        }
+      }
+    },
+    {
+      "name": "service_status",
+      "title": "Service status",
+      "category": "system_state",
+      "read_only": true,
+      "description": "Reports LoadState/ActiveState/SubState/UnitFileState/FragmentPath for a systemd unit. Never starts, stops, enables, or reloads anything.",
+      "exec": {
+        "kind": "argv",
+        "binary": "systemctl",
+        "argv": [
+          "show",
+          "--no-pager",
+          "--no-legend",
+          "--property=LoadState,ActiveState,SubState,UnitFileState,FragmentPath",
+          "--",
+          "{unit}"
+        ],
+        "slots": {
+          "unit": {
+            "from": "unit",
+            "validator": "systemd-unit-name"
+          }
+        },
+        "env": {
+          "PATH": "/usr/bin:/usr/sbin",
+          "LC_ALL": "C",
+          "SYSTEMD_PAGER": "cat"
+        },
+        "cwd": "/",
+        "stdin": "devnull"
+      },
+      "parameters": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "unit"
+        ],
+        "properties": {
+          "unit": {
+            "type": "string",
+            "maxLength": 128,
+            "x-validator": "systemd-unit-name",
+            "description": "Unit name, e.g. ssh.service. Must not start with '-'."
+          }
+        }
+      },
+      "returns": {
+        "type": "object",
+        "description": "One snapshot of the requested systemd unit properties.",
+        "required": [
+          "load_state",
+          "active_state",
+          "sub_state",
+          "unit_file_state",
+          "fragment_path"
+        ],
+        "additionalProperties": false,
+        "properties": {
+          "load_state": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "systemd LoadState, e.g. loaded or not-found."
+          },
+          "active_state": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "systemd ActiveState, e.g. active or inactive."
+          },
+          "sub_state": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "systemd SubState, e.g. running or dead."
+          },
+          "unit_file_state": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "systemd UnitFileState, e.g. enabled or disabled."
+          },
+          "fragment_path": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Path of the loaded unit file, if any."
+          }
+        }
+      },
+      "limits": {
+        "max_output_bytes": 8192,
+        "timeout_seconds": 3
+      }
+    },
+    {
+      "name": "list_installed_packages",
+      "title": "List installed packages",
+      "category": "system_state",
+      "read_only": true,
+      "description": "Lists installed packages using one fixed read-only package-manager command. manager=auto detects the distribution from os-release and never executes a probe.",
+      "exec": {
+        "kind": "argv",
+        "binary": "dpkg-query",
+        "argv": [
+          "-W"
+        ],
+        "slots": {},
+        "env": {
+          "PATH": "/usr/bin:/usr/sbin",
+          "LC_ALL": "C"
+        },
+        "cwd": "/",
+        "stdin": "devnull"
+      },
+      "parameters": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "manager": {
+            "type": "string",
+            "enum": [
+              "auto",
+              "dpkg",
+              "rpm",
+              "pacman"
+            ],
+            "default": "auto",
+            "x-validator": "enum-token",
+            "description": "Package manager to use. auto reads os-release, then the first allowlisted binary visible on the child PATH."
+          },
+          "limit": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 2000,
+            "default": 2000,
+            "x-validator": "bounded-int",
+            "description": "Maximum number of package records to emit."
+          }
+        }
+      },
+      "returns": {
+        "type": "object",
+        "description": "Installed packages reported by one package manager.",
+        "required": [
+          "manager",
+          "packages",
+          "count",
+          "truncated"
+        ],
+        "additionalProperties": false,
+        "properties": {
+          "manager": {
+            "type": "string",
+            "enum": [
+              "dpkg",
+              "rpm",
+              "pacman"
+            ],
+            "description": "Package manager that answered the query."
+          },
+          "packages": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "required": [
+                "name",
+                "version"
+              ],
+              "additionalProperties": false,
+              "properties": {
+                "name": {
+                  "type": "string",
+                  "minLength": 1
+                },
+                "version": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                }
+              }
+            },
+            "description": "Package records sorted by name."
+          },
+          "count": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "Number of records in packages."
+          },
+          "truncated": {
+            "type": "boolean",
+            "description": "True when limit or the output cap stopped the listing."
+          }
+        }
+      },
+      "limits": {
+        "max_output_bytes": 262144,
+        "timeout_seconds": 15
+      }
+    },
+    {
+      "name": "disk_usage",
+      "title": "Disk usage",
+      "category": "system",
+      "read_only": true,
+      "description": "Reports byte and inode totals for the filesystem holding path.",
+      "exec": {
+        "kind": "native",
+        "handler": "system.disk_usage"
+      },
+      "parameters": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "path": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 4096,
+            "default": "{cwd}",
+            "x-validator": "sandboxed-path",
+            "description": "Existing path on the filesystem to report; defaults to {cwd}."
+          }
+        }
+      },
+      "returns": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "path",
+          "total_bytes",
+          "used_bytes",
+          "free_bytes",
+          "available_bytes",
+          "total_inodes",
+          "used_inodes",
+          "free_inodes",
+          "available_inodes",
+          "total_human",
+          "used_human",
+          "free_human",
+          "available_human"
+        ],
+        "properties": {
+          "path": {
+            "type": "string"
+          },
+          "total_bytes": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "used_bytes": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "free_bytes": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "available_bytes": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "total_inodes": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "used_inodes": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "free_inodes": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "available_inodes": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "total_human": {
+            "type": "string"
+          },
+          "used_human": {
+            "type": "string"
+          },
+          "free_human": {
+            "type": "string"
+          },
+          "available_human": {
+            "type": "string"
+          }
+        }
+      },
+      "limits": {
+        "max_output_bytes": 262144
+      }
+    },
+    {
+      "name": "memory_usage",
+      "title": "Memory usage",
+      "category": "system",
+      "read_only": true,
+      "description": "Reports memory and swap totals from /proc/meminfo in bytes.",
+      "exec": {
+        "kind": "native",
+        "handler": "system.memory_usage"
+      },
+      "parameters": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {}
+      },
+      "returns": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "total_bytes",
+          "used_bytes",
+          "available_bytes",
+          "free_bytes",
+          "used_percent",
+          "available_percent",
+          "free_percent",
+          "swap_total_bytes",
+          "swap_used_bytes",
+          "swap_free_bytes",
+          "swap_used_percent",
+          "cached_bytes",
+          "buffers_bytes"
+        ],
+        "properties": {
+          "total_bytes": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "used_bytes": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "available_bytes": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "free_bytes": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "used_percent": {
+            "type": "number",
+            "minimum": 0,
+            "maximum": 100
+          },
+          "available_percent": {
+            "type": "number",
+            "minimum": 0,
+            "maximum": 100
+          },
+          "free_percent": {
+            "type": "number",
+            "minimum": 0,
+            "maximum": 100
+          },
+          "swap_total_bytes": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "swap_used_bytes": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "swap_free_bytes": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "swap_used_percent": {
+            "type": "number",
+            "minimum": 0,
+            "maximum": 100
+          },
+          "cached_bytes": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "buffers_bytes": {
+            "type": "integer",
+            "minimum": 0
+          }
+        }
+      },
+      "limits": {
+        "max_output_bytes": 262144
+      }
+    },
+    {
+      "name": "load_average",
+      "title": "Load average",
+      "category": "system",
+      "read_only": true,
+      "description": "Reports load averages, uptime and boot time without spawning uptime.",
+      "exec": {
+        "kind": "native",
+        "handler": "system.load_average"
+      },
+      "parameters": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {}
+      },
+      "returns": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "load1",
+          "load5",
+          "load15",
+          "uptime_seconds",
+          "btime"
+        ],
+        "properties": {
+          "load1": {
+            "type": "number",
+            "minimum": 0
+          },
+          "load5": {
+            "type": "number",
+            "minimum": 0
+          },
+          "load15": {
+            "type": "number",
+            "minimum": 0
+          },
+          "uptime_seconds": {
+            "type": "number",
+            "minimum": 0
+          },
+          "btime": {
+            "type": "integer",
+            "minimum": 0
+          }
+        }
+      },
+      "limits": {
+        "max_output_bytes": 262144
+      }
+    },
+    {
+      "name": "list_processes",
+      "title": "List processes",
+      "category": "system",
+      "read_only": true,
+      "description": "Reports a sorted snapshot of processes from /proc.",
+      "exec": {
+        "kind": "native",
+        "handler": "system.list_processes"
+      },
+      "parameters": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "sort": {
+            "type": "string",
+            "enum": [
+              "cpu",
+              "mem",
+              "pid"
+            ],
+            "default": "pid",
+            "x-validator": "enum-token",
+            "description": "Primary process sort key."
+          },
+          "order": {
+            "type": "string",
+            "enum": [
+              "asc",
+              "desc"
+            ],
+            "default": "asc",
+            "x-validator": "enum-token",
+            "description": "Sort direction."
+          },
+          "limit": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 200,
+            "default": 200,
+            "x-validator": "bounded-int",
+            "description": "Maximum number of processes to emit."
+          },
+          "fields": {
+            "type": "array",
+            "minItems": 1,
+            "maxItems": 10,
+            "items": {
+              "type": "string",
+              "enum": [
+                "pid",
+                "comm",
+                "state",
+                "ppid",
+                "cpu_seconds",
+                "rss_bytes",
+                "vsize_bytes",
+                "threads",
+                "user",
+                "group"
+              ]
+            },
+            "description": "Closed subset of process-record fields to return."
+          },
+          "resolve_names": {
+            "type": "boolean",
+            "default": false,
+            "description": "Resolve user and group names via NSS."
+          }
+        }
+      },
+      "returns": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "processes",
+          "count",
+          "truncated"
+        ],
+        "properties": {
+          "processes": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "pid": {
+                  "type": "integer"
+                },
+                "comm": {
+                  "type": "string"
+                },
+                "state": {
+                  "type": "string"
+                },
+                "ppid": {
+                  "type": "integer"
+                },
+                "cpu_seconds": {
+                  "type": "number",
+                  "minimum": 0
+                },
+                "rss_bytes": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "vsize_bytes": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "threads": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "user": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "group": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                }
+              }
+            }
+          },
+          "count": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "truncated": {
+            "type": "boolean"
+          }
+        }
+      },
+      "limits": {
+        "max_output_bytes": 262144
+      }
+    }
+  ]
+}
