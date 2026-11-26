@@ -1,0 +1,397 @@
+"""Cross-tool integration suite for the shipped catalog (TODO row 29).
+
+Rows 11-24 test each handler through a one-tool catalog; row 26 assembles the
+shipped document. This suite closes the gap between them and pins three
+properties of the whole catalog:
+
+* **Every tool dispatches.** Each of the sixteen tools of ``tools/tools.json``
+  runs through the real loader, executor, registry and handler/parser wiring
+  with one representative, policy-valid call and returns ``ok: true``.
+* **Every payload honours its declared contract.** The suite enables
+  ``READ_TOOLS_STRICT_RETURNS=1`` (the mode ``scripts/check.sh`` exports) so the
+  executor itself validates handler output against ``returns`` and rejects a
+  contract violation as ``E_INTERNAL``. The tests additionally validate the
+  payload independently, so a bug that disabled the executor check would still
+  fail here (plan §5.2, acceptance criterion 9).
+* **Reads are repeatable.** ``f(x) == f(f(x))`` (plan §10.6) is interpreted at
+  the dispatch boundary: two identical calls with identical inputs produce
+  identical envelopes apart from ``meta.duration_ms``. Every volatile source is
+  pinned -- recorded ``/proc`` fixtures, a synthetic ``statvfs``, fixed load
+  averages, and a recorded argv runner -- so the comparison is exact rather
+  than a shape-only check.
+
+The argv tools still go through their real catalog entries and their real
+``ServiceStatusRunner``/``PackageListRunner`` parsers; only the child process is
+replaced by recorded stdout. That keeps the suite offline, deterministic and
+free of any dependency on the host's systemd or package manager.
+"""
+
+from __future__ import annotations
+
+import os
+from collections.abc import Mapping
+from dataclasses import replace
+from pathlib import Path
+from typing import Any, Final
+
+import pytest
+from jsonschema import Draft202012Validator
+
+from read_tools.catalog import Catalog, CatalogTool, load_catalog
+from read_tools.cli import CatalogCommandRunner, build_registry
+from read_tools.envelope import Envelope, ErrorCode
+from read_tools.executor import (
+    AuditOutcome,
+    DispatchContext,
+    Executor,
+    HandlerResult,
+)
+from read_tools.native import metrics
+from read_tools.registry import HandlerRegistry
+
+REPO_ROOT: Final = Path(__file__).resolve().parents[1]
+CATALOG_PATH: Final = REPO_ROOT / "tools" / "tools.json"
+MINIMAL_CATALOG_PATH: Final = REPO_ROOT / "tests" / "fixtures" / "catalog" / "valid_minimal.json"
+FIXTURE_ROOT: Final = REPO_ROOT / "tests" / "fixtures"
+FILES_ROOT: Final = FIXTURE_ROOT / "files"
+PROC_GOLDEN_ROOT: Final = FILES_ROOT / "proc"
+TEXT_FILE: Final = FILES_ROOT / "text.txt"
+
+#: Plan §5.2 switch; ``scripts/check.sh`` exports it for the whole gate.
+STRICT_RETURNS_ENV: Final = "READ_TOOLS_STRICT_RETURNS"
+
+#: Recorded child stdout. The service runner maps these five keys and drops
+#: anything else; the package runner reads one ``name<TAB>version`` row per line.
+SERVICE_STDOUT: Final = (
+    "LoadState=loaded\n"
+    "ActiveState=active\n"
+    "SubState=running\n"
+    "UnitFileState=enabled\n"
+    "FragmentPath=/usr/lib/systemd/system/dbus.service\n"
+)
+DPKG_STDOUT: Final = "bash\t5.2\nzlib1g\t1:1.3\n"
+
+#: Synthetic filesystem statistics keep ``disk_usage`` byte-for-byte repeatable.
+STATVFS_RESULT: Final = os.statvfs_result((4096, 4096, 1000, 250, 200, 5000, 4000, 3900, 0, 255))
+
+#: Fixed load averages keep ``load_average`` repeatable without the live host.
+LOAD_AVERAGES: Final[tuple[float, float, float]] = (0.5, 0.25, 0.125)
+
+#: One hostile-but-valid ``comm`` value proves the fixture is parsed by the
+#: last-``)`` rule (finding M9) rather than by a naive split.
+PROCESS_FIXTURES: Final[tuple[tuple[int, str], ...]] = ((1, "systemd"), (42, "worker (pool)"))
+
+
+def representative_calls() -> dict[str, dict[str, Any]]:
+    """Return one policy-valid call per shipped tool, keyed by exact name.
+
+    Paths point into the checked-in fixture tree, which lies under the
+    ``{cwd}`` allowed root when the catalog is loaded with ``cwd=REPO_ROOT``.
+    ``limit`` keeps the two host-facing listings small; the argv tools name an
+    explicit package manager so detection never reads the host's os-release.
+    """
+    return {
+        "read_file": {"path": str(TEXT_FILE)},
+        "list_directory": {"path": str(FILES_ROOT)},
+        "stat_path": {"path": str(TEXT_FILE)},
+        "read_structured_config": {"path": str(MINIMAL_CATALOG_PATH), "format": "json"},
+        "hash_file": {"path": str(TEXT_FILE)},
+        "find_paths": {"root": str(FILES_ROOT), "name_pattern": "*.txt"},
+        "search_text": {"root": str(FILES_ROOT), "files_pattern": "*.txt", "query": "alpha"},
+        "command_available": {"name": "python3"},
+        "list_env_names": {},
+        "read_env_var": {"name": "PATH"},
+        "service_status": {"unit": "dbus.service"},
+        "list_installed_packages": {"manager": "dpkg", "limit": 5},
+        "disk_usage": {"path": str(FILES_ROOT)},
+        "memory_usage": {},
+        "load_average": {},
+        "list_processes": {"limit": 5},
+    }
+
+
+TOOL_NAMES: Final[tuple[str, ...]] = tuple(sorted(representative_calls()))
+
+
+def process_stat_line(pid: int, comm: str) -> str:
+    """Return one valid ``/proc/<pid>/stat`` line with the required fields."""
+    tokens = [
+        "S",  # 0 state
+        "1",  # 1 ppid
+        "1",
+        "1",
+        "0",
+        "-1",
+        "4194560",
+        "100",
+        "0",
+        "0",
+        "0",
+        "5",  # 11 utime
+        "10",  # 12 stime
+        "0",
+        "0",
+        "20",
+        "0",
+        "1",  # 17 threads
+        "0",
+        "1000",
+        "4096",  # 20 vsize
+        "1024",  # 21 rss pages
+    ]
+    return f"{pid} ({comm}) {' '.join(tokens)}\n"
+
+
+def stable_projection(envelope: Envelope) -> dict[str, Any]:
+    """Return the envelope without its elapsed-time metadata.
+
+    ``meta.duration_ms`` is a measurement of the call, not part of its result,
+    so it is the only field excluded from the repeatability comparison.
+    """
+    payload = envelope.to_dict()
+    meta = dict(payload["meta"])
+    meta.pop("duration_ms", None)
+    payload["meta"] = meta
+    return payload
+
+
+class RecordedCommandRunner:
+    """A ``CommandRunner`` that replays recorded child stdout per argv tool."""
+
+    def __init__(self) -> None:
+        self.calls: list[tuple[str, DispatchContext]] = []
+
+    def run(
+        self,
+        tool: CatalogTool,
+        context: DispatchContext,
+    ) -> HandlerResult | Mapping[str, Any]:
+        """Record the delegated call and return deterministic child output."""
+        self.calls.append((tool.name, context))
+        if tool.name == "service_status":
+            stdout = SERVICE_STDOUT
+        elif tool.name == "list_installed_packages":
+            stdout = DPKG_STDOUT
+        else:  # pragma: no cover - the shipped catalog has exactly two argv tools
+            raise AssertionError(f"unexpected argv tool {tool.name!r}")
+        return HandlerResult(
+            data={"stdout": stdout, "stderr": ""},
+            exit_code=0,
+            bytes_out=len(stdout.encode("utf-8")),
+        )
+
+
+def violating_handler(_context: DispatchContext) -> HandlerResult:
+    """Return a payload that violates the minimal catalog's ``returns``."""
+    return HandlerResult(
+        data={
+            "path": "/tmp/contract.txt",
+            "lines": "many",  # declared as integer
+            "total_lines": 1,
+            "truncated": False,
+            "content": "contract",
+        }
+    )
+
+
+def load_minimal_catalog() -> Catalog:
+    """Load the one-tool fixture through the real schema and linter."""
+    return load_catalog(MINIMAL_CATALOG_PATH, cwd=str(REPO_ROOT), expected_tool_count=1)
+
+
+def build_strict_executor(catalog: Catalog, handler: Any = violating_handler) -> Executor:
+    """Build an executor over ``catalog`` with a single test handler."""
+    return Executor(
+        catalog,
+        HandlerRegistry({"filesystem.read_file": handler}),
+        geteuid=lambda: 1000,
+    )
+
+
+def read_file_tool(catalog: Catalog) -> CatalogTool:
+    """Return the minimal catalog's ``read_file`` tool, asserting it exists."""
+    tool = catalog.tool("read_file")
+    assert tool is not None
+    return tool
+
+
+@pytest.fixture(scope="module")
+def catalog() -> Catalog:
+    """Load the shipped sixteen-tool document with a fixed ``{cwd}``."""
+    return load_catalog(CATALOG_PATH, cwd=str(REPO_ROOT))
+
+
+@pytest.fixture()
+def recorded_proc(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    """Create a recorded procfs under ``tmp_path`` and point metrics at it.
+
+    The committed goldens carry a ``.golden`` suffix, so the test copies them
+    to the kernel's exact names. Two numeric pid directories keep
+    ``list_processes`` non-vacuous; the other files are ignored by the walker.
+    """
+    proc = tmp_path / "proc"
+    proc.mkdir()
+    for name in ("meminfo", "uptime", "stat"):
+        (proc / name).write_text(
+            (PROC_GOLDEN_ROOT / f"{name}.golden").read_text(encoding="utf-8"),
+            encoding="utf-8",
+        )
+    for pid, comm in PROCESS_FIXTURES:
+        directory = proc / str(pid)
+        directory.mkdir()
+        (directory / "stat").write_text(process_stat_line(pid, comm), encoding="utf-8")
+    monkeypatch.setattr(metrics, "PROC_ROOT", str(proc))
+    return proc
+
+
+@pytest.fixture()
+def executor(
+    catalog: Catalog,
+    recorded_proc: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> Executor:
+    """Build the real catalog executor with every volatile source pinned."""
+    monkeypatch.setattr(os, "statvfs", lambda _path: STATVFS_RESULT)
+    monkeypatch.setattr(os, "getloadavg", lambda: LOAD_AVERAGES)
+    runner = CatalogCommandRunner(RecordedCommandRunner())
+    return Executor(catalog, build_registry(), command_runner=runner, geteuid=lambda: 1000)
+
+
+# ---------------------------------------------------------------------------
+# Dispatch coverage
+# ---------------------------------------------------------------------------
+
+
+def test_the_matrix_covers_exactly_the_shipped_catalog(catalog: Catalog) -> None:
+    """The integration matrix names every shipped tool, and nothing else."""
+    assert set(representative_calls()) == set(catalog.tool_names)
+    assert len(TOOL_NAMES) == 16
+    for tool in catalog.tools:
+        assert tool.read_only is True
+        assert tool.returns is not None
+
+
+@pytest.mark.parametrize("name", TOOL_NAMES)
+def test_every_tool_dispatches_and_satisfies_its_returns_contract(
+    executor: Executor,
+    catalog: Catalog,
+    name: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """All sixteen tools succeed and their payload matches the declared shape."""
+    monkeypatch.setenv(STRICT_RETURNS_ENV, "1")
+
+    envelope = executor.dispatch(name, representative_calls()[name])
+
+    assert envelope.ok is True, envelope.to_dict()
+    assert envelope.error is None
+    assert envelope.tool == name
+
+    tool = catalog.tool(name)
+    assert tool is not None and tool.returns is not None
+    Draft202012Validator.check_schema(tool.returns)
+    assert list(Draft202012Validator(tool.returns).iter_errors(envelope.data)) == []
+
+    meta = envelope.to_dict()["meta"]
+    assert set(meta) == {"truncated", "duration_ms", "limits_applied", "skipped", "errors"}
+    assert meta["skipped"] >= 0
+    assert meta["errors"] >= 0
+
+    audit = executor.get_audit()[-1]
+    assert audit.tool == name
+    assert audit.outcome is AuditOutcome.SUCCESS
+    assert audit.stage == "return"
+    assert audit.error_code is None
+
+
+@pytest.mark.parametrize("name", TOOL_NAMES)
+def test_repeated_dispatch_is_idempotent(executor: Executor, name: str) -> None:
+    """``f(x) == f(f(x))``: an identical call repeats an identical envelope."""
+    calls = representative_calls()
+
+    first = executor.dispatch(name, calls[name])
+    second = executor.dispatch(name, calls[name])
+
+    assert first.ok is True, first.to_dict()
+    assert second.ok is True, second.to_dict()
+    assert stable_projection(first) == stable_projection(second)
+
+
+# ---------------------------------------------------------------------------
+# Strict-returns mode
+# ---------------------------------------------------------------------------
+
+
+def test_strict_mode_rejects_a_handler_that_violates_its_contract(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Enabling the mode turns a bad payload into an audited ``E_INTERNAL``."""
+    monkeypatch.setenv(STRICT_RETURNS_ENV, "1")
+    catalog = load_minimal_catalog()
+    executor = build_strict_executor(catalog)
+
+    envelope = executor.dispatch("read_file", {"path": str(TEXT_FILE)})
+
+    assert envelope.ok is False
+    assert envelope.error is not None
+    assert envelope.error.code is ErrorCode.E_INTERNAL
+    assert envelope.error.details == {
+        "reason": "returns_contract_violation",
+        "path": "lines",
+    }
+
+    audit = executor.get_audit()[-1]
+    assert audit.outcome is AuditOutcome.ERROR
+    assert audit.stage == "return"
+    assert audit.validator == "returns"
+    assert audit.reason == "returns_contract_violation"
+    assert audit.detail == "lines"
+
+
+def test_strict_mode_is_off_unless_the_switch_is_exactly_one(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """``true``/``0``/empty leave the contract check off, as the plan specifies."""
+    catalog = load_minimal_catalog()
+    executor = build_strict_executor(catalog)
+
+    for value in ("0", "true", ""):
+        monkeypatch.setenv(STRICT_RETURNS_ENV, value)
+        envelope = executor.dispatch("read_file", {"path": str(TEXT_FILE)})
+        assert envelope.ok is True, value
+
+    monkeypatch.delenv(STRICT_RETURNS_ENV, raising=False)
+    assert executor.dispatch("read_file", {"path": str(TEXT_FILE)}).ok is True
+
+
+def test_strict_mode_refuses_an_invalid_returns_schema(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A malformed ``returns`` schema is a host wiring bug, not a payload bug."""
+    monkeypatch.setenv(STRICT_RETURNS_ENV, "1")
+    catalog = load_minimal_catalog()
+    tool = read_file_tool(catalog)
+    broken = replace(catalog, tools=(replace(tool, returns={"type": "nonsense"}),))
+    executor = build_strict_executor(broken)
+
+    envelope = executor.dispatch("read_file", {"path": str(TEXT_FILE)})
+
+    assert envelope.ok is False
+    assert envelope.error is not None
+    assert envelope.error.code is ErrorCode.E_INTERNAL
+    assert executor.get_audit()[-1].reason == "invalid_returns_schema"
+
+
+def test_a_tool_without_a_returns_schema_is_skipped_in_strict_mode(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A private tool may omit ``returns``; strict mode does not invent one."""
+    monkeypatch.setenv(STRICT_RETURNS_ENV, "1")
+    catalog = load_minimal_catalog()
+    tool = read_file_tool(catalog)
+    without_returns = replace(catalog, tools=(replace(tool, returns=None),))
+    executor = build_strict_executor(without_returns)
+
+    envelope = executor.dispatch("read_file", {"path": str(TEXT_FILE)})
+
+    assert envelope.ok is True

@@ -19,6 +19,7 @@ constructed around them.
 
 from __future__ import annotations
 
+import copy
 import errno
 import json
 from dataclasses import replace
@@ -76,8 +77,17 @@ def build_catalog(
     *,
     expected_tool_count: int = 1,
 ) -> Catalog:
-    """Load a fixture around ``tmp_path`` as the expanded ``{cwd}`` root."""
-    source = document if document is not None else fixture(VALID_MINIMAL)
+    """Load a fixture around ``tmp_path`` as the expanded ``{cwd}`` root.
+
+    The stub handlers in this module return deliberately arbitrary payloads to
+    observe pipeline mechanics, so the fixture's real ``returns`` contracts are
+    removed. Row 29's ``tests/test_integration.py`` owns the strict-returns
+    contract check and exercises it through the shipped catalog.
+    """
+    source = copy.deepcopy(document if document is not None else fixture(VALID_MINIMAL))
+    for tool in source.get("tools", []):
+        if isinstance(tool, dict):
+            tool.pop("returns", None)
     return Catalog.from_document(
         source,
         cwd=str(tmp_path),

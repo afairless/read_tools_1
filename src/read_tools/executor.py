@@ -10,7 +10,9 @@ through the single :meth:`Executor._finish` door:
 5. semantic validation through the §7.2 validator chain;
 6. effective-limit merge (tool limits may only lower ``limits_defaults``);
 7. execute: a native handler from the registry, or the injected argv runner;
-8. normalise the handler result (row 10 adds bounded argv post-processing);
+8. normalise the handler result (row 10 adds bounded argv post-processing) and,
+   when ``READ_TOOLS_STRICT_RETURNS=1``, validate its ``data`` against the
+   tool's declared ``returns`` schema (plan §5.2, §12.9);
 9. append an audit record to the bounded in-memory ring buffer;
 10. return a :class:`read_tools.envelope.Envelope`.
 
@@ -106,6 +108,11 @@ _STAGE_LIMITS = "limits"
 _STAGE_EXECUTE = "execute"
 _STAGE_POSTPROCESS = "postprocess"
 _STAGE_RETURN = "return"
+
+#: Environment variable enabling the handler-output contract check of plan
+#: §5.2. ``scripts/check.sh`` exports it for the whole verification gate; a
+#: production host leaves it unset so ordinary dispatch pays nothing for it.
+_STRICT_RETURNS_ENV: Final = "READ_TOOLS_STRICT_RETURNS"
 
 #: Stages whose failure is a *rejection* (bad input) rather than an execution
 #: error. Both are audited; the distinction is useful to a host.
@@ -1084,7 +1091,9 @@ class Executor:
 
         state.stage = _STAGE_POSTPROCESS
         state.validator = "postprocess"
-        return _normalise_result(raw)
+        result = _normalise_result(raw)
+        _enforce_returns_contract(tool, result.data)
+        return result
 
     def _execute(
         self,
@@ -1522,6 +1531,64 @@ def _normalise_result(raw: object) -> HandlerResult:
         stage=_STAGE_POSTPROCESS,
         validator="postprocess",
         reason="handler_result_not_mapping",
+    )
+
+
+def _strict_returns_enabled() -> bool:
+    """Return whether ``READ_TOOLS_STRICT_RETURNS`` is exactly ``"1"``.
+
+    The plan names ``=1`` as the switch, so ``true``, an empty value and any
+    other spelling leave the check off. Reading the environment at dispatch
+    time (never at import time) keeps the gate a property of the process that
+    runs the test suite, not of a daemon that imported the module earlier.
+    """
+    return os.environ.get(_STRICT_RETURNS_ENV) == "1"
+
+
+def _enforce_returns_contract(tool: CatalogTool, data: Any) -> None:
+    """Validate handler output against the catalog's declared ``returns``.
+
+    Plan §5.2: ``returns`` is a contract, not decoration. Production dispatch
+    does not pay for the check; the test suite and ``scripts/check.sh`` set
+    :data:`_STRICT_RETURNS_ENV` so every handler's payload is validated against
+    the schema the catalog publishes (acceptance criterion 9).
+
+    A violation is a *host wiring bug*, not a caller error, so it becomes
+    ``E_INTERNAL`` with a machine-readable audit reason. The wire message stays
+    the fixed literal; the dotted instance path is audit/``details`` data only,
+    because it can name a field of the returned payload. A tool without a
+    ``returns`` schema is skipped: the catalog schema requires ``returns`` for
+    shipped tools, but a host may register a private tool without one.
+    """
+    if tool.returns is None or not _strict_returns_enabled():
+        return
+    try:
+        Draft202012Validator.check_schema(tool.returns)
+        errors = sorted(
+            Draft202012Validator(tool.returns).iter_errors(data),
+            key=lambda error: (
+                tuple(str(part) for part in error.absolute_path),
+                str(error.validator or ""),
+            ),
+        )
+    except SchemaError:
+        raise _Rejection(
+            ErrorCode.E_INTERNAL,
+            stage=_STAGE_RETURN,
+            validator="returns",
+            reason="invalid_returns_schema",
+        ) from None
+    if not errors:
+        return
+
+    path = ".".join(str(part) for part in errors[0].absolute_path) or None
+    raise _Rejection(
+        ErrorCode.E_INTERNAL,
+        stage=_STAGE_RETURN,
+        validator="returns",
+        reason="returns_contract_violation",
+        detail=path,
+        details={"reason": "returns_contract_violation", "path": path},
     )
 
 
