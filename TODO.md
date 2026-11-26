@@ -1,76 +1,72 @@
-# Implementation Plan: Read-Only Local System Tool Catalog
+# Implementation Plan: Read-Only Tool Catalog v1.1 Extension
 
-Source: `docs/research/read-only-tool-catalog-plan.md` (v2, reviewed 2025-11-25)
-Reference (frozen, never modified): `docs/research/tool.py` — historical prototype, R15
+Source: `docs/research/read-only-tool-catalog-v1.1-extension-plan.md` (v3, decisions D1–D18
+resolved, review findings F1–F23 folded in)
 
-Every step is one logical unit: code + tests + `bash scripts/check.sh` green + one
-conventional commit, per the incremental-development workflow. Steps build strictly on
-earlier ones; no step may be started while its predecessor is uncommitted.
+Normative predecessor: `docs/research/read-only-tool-catalog-plan.md` (v2 — still the source
+for the sixteen v1 tools, the dispatch pipeline, the envelope, the glob grammar and the path
+policy). Frozen reference: `docs/research/tool.py` (byte-identical, v2 R15).
+
+Every step is one logical unit: code + tests + `bash scripts/check.sh` green + one conventional
+commit, per the incremental-development workflow. Steps build strictly on earlier ones; no step
+may be started while its predecessor is uncommitted. Target end state: 23 tools,
+`schema_version` `1.1.0`, four capability families added (vcs, database, document, compute).
 
 ## Steps
 
 | # | Commit message | Logical unit | Key deliverables | Tests |
 | --- | --- | --- | --- | --- |
-| 1 | chore: scaffold uv project and verification script | Scaffold | git init, pyproject.toml, uv.lock, .gitignore, scripts/check.sh, tests/test_smoke.py, README.md stub | smoke |
-| 2 | docs: specify denied-path glob semantics | Glob semantics spec | docs/research/denied-path-glob-semantics.md (tokens, anchoring, non-goals, 20-row decision table) | — |
-| 3 | feat: add catalog JSON schema | Catalog schema | tools/toolfile.schema.json (draft 2020-12, §5.6 only), tests/test_toolfile_schema.py, tests/fixtures/catalog/ negative docs | unit |
-| 4 | feat: add catalog linter for non-schema rules | Catalog linter | tools/lint_catalog.py (§5.7 codes), tests/test_lint_catalog.py, one negative fixture per L_* code | unit |
-| 5 | feat: add response envelope and error codes | Envelope + errno mapping | src/read_tools/__init__.py, envelope.py, tests/test_envelope.py | unit |
-| 6 | feat: implement sandboxed path policy | Path policy + deny glob matcher | src/read_tools/policy.py (component lstat walk, no realpath, deny matching per Step 2 table), tests/test_policy.py, tests/fixtures/sandbox/ | unit, property-based |
-| 7 | feat: implement parameter validator chain | Validators | src/read_tools/validate.py (§7.2 chain), tests/test_validate.py, tests/fixtures/injection/ MUST_REJECT vs MUST_BE_INERT corpora | unit, property-based |
-| 8 | feat: add catalog loader with schema and linter validation | Catalog loader | src/read_tools/catalog.py (~/{cwd} expansion, version policy, to_openai_tools(), poisoned-catalog rejection), tests/test_catalog.py | unit |
-| 9 | feat: implement executor dispatch pipeline with audit trail | Executor pipeline + registry | src/read_tools/executor.py (§7.1 steps 1–4, 9–10), registry.py, tests/test_executor.py, poisoned-catalog suite | unit |
-| 10 | feat: add bounded argv runner and native deadline | Bounded subprocess runner + Deadline | src/read_tools/executor.py (§7.1 steps 6–8, §7.5 incremental reader, Deadline), tests/test_argv_runner.py | unit |
-| 11 | feat: implement read_file handler | read_file | src/read_tools/native/files.py, tests/fixtures/files/, tests/test_native_read_file.py (magic bytes, FIFO, 10 MB, 0-byte /proc goldens) | unit |
-| 12 | feat: implement list_directory handler | list_directory | src/read_tools/native/files.py, tests/test_native_list_directory.py (deterministic sort, denied omitted, symlinks listed not descended) | unit |
-| 13 | feat: implement stat_path handler | stat_path | src/read_tools/native/files.py, tests/test_native_stat_path.py (lstat only, resolve_names default false) | unit |
-| 14 | feat: implement hash_file handler | hash_file | src/read_tools/native/files.py, tests/test_native_hash_file.py (partial hash, complete flag, deadline) | unit |
-| 15 | feat: implement find_paths handler | find_paths + walker | src/read_tools/native/search.py (in-process glob walk, max_visited budget), tests/test_native_find_paths.py | unit |
-| 16 | feat: implement search_text handler | search_text | src/read_tools/native/search.py, tests/test_native_search_text.py (regex vs literal, match caps, deadline partials) | unit |
-| 17 | feat: implement command_available handler | command_available | src/read_tools/native/search.py, tests/test_native_command_available.py (never executes, never returns /bin/*) | unit |
-| 18 | feat: implement read_structured_config handler | read_structured_config | src/read_tools/native/config.py, tests/test_native_read_structured_config.py (json/toml/ini, E_PARSE_FAILED, no interpolation) | unit |
-| 19 | feat: implement environment name and value tools | list_env_names + read_env_var | src/read_tools/native/env.py, tests/test_native_env.py (denied patterns, _FILE suffix, 4096-byte truncation) | unit |
-| 20 | feat: implement disk_usage handler | disk_usage | src/read_tools/native/metrics.py, tests/test_native_disk_usage.py (statvfs, {cwd} default, inodes) | unit |
-| 21 | feat: implement memory_usage and load_average handlers | memory_usage + load_average | src/read_tools/native/metrics.py, tests/test_native_memory_load.py (recorded /proc/meminfo, uptime, stat fixtures) | unit |
-| 22 | feat: implement list_processes handler | list_processes | src/read_tools/native/metrics.py, tests/test_native_list_processes.py (comm with space and paren, vanished pids, no NSS by default) | unit |
-| 23 | feat: implement service_status handler | service_status | src/read_tools/argv/services.py, tests/test_argv_services.py (byte-identical argv, --guard, devnull stdin, cwd /) | unit |
-| 24 | feat: implement list_installed_packages handler | list_installed_packages | src/read_tools/argv/packages.py, tests/test_argv_packages.py (auto detection without probing, bounded output, missing binary) | unit |
-| 25 | feat: add read-tools CLI with explain mode | CLI | src/read_tools/cli.py (call, --explain, env-selected catalog path), tests/test_cli.py | unit |
-| 26 | feat: assemble the sixteen-tool catalog document | tools.json | tools/tools.json (all 16 tools of §6), tests/test_tools_json.py (schema + linter clean, count 16, read_only true) | integration |
-| 27 | feat: add offline catalog load-and-call example | Offline example | examples/load_and_call.py (recorded tool-call fixture, stub transport, optional --live), tests/test_example.py | integration |
-| 28 | test: add read-only proof and forbidden-API harness | Read-only proof | tests/test_no_write.py (metadata snapshot + sys.addaudithook), forbidden-API grep lint, optional bwrap job in scripts/check.sh | integration |
-| 29 | test: add cross-tool integration suite | Integration suite | tests/test_integration.py (all 16 tools through dispatch, strict-returns mode, idempotency f(x)==f(f(x))) | integration |
-| 30 | docs: document catalog usage and residual risks | README + docstrings | README.md (loading, adding a tool, dropped capabilities §6.1, residual risks §16), module and handler docstrings, glob spec cross-check | — |
+| 1 | chore: bump catalog schema version to 1.1.0 | Catalog version constants | `src/read_tools/catalog.py` (`SUPPORTED_SCHEMA_VERSION`, `SUPPORTED_MINOR`), `tests/test_catalog.py` version-policy cases (`1.2.0` mismatch, `1.1.7` patch silence), 31 `tests/fixtures/**/*.json` bumped to `1.1.0`, README version note. `EXPECTED_TOOL_COUNT` stays `16` (see Notes) | unit |
+| 2 | feat: add max_document_bytes catalog limit | Limit key | `tools/toolfile.schema.json` (limit key in all three limit sets), `limits_defaults` in `tools/tools.json`, closed key set in `tools/lint_catalog.py`, docs pointer to plan §2.4 | unit |
+| 3 | feat: add E_UNSUPPORTED_FORMAT error code | Envelope error code | `src/read_tools/envelope.py` enum member + fixed `ERROR_MESSAGES` entry with no interpolation, README error table row | unit |
+| 4 | feat: add git-revision and repo-relative-path validators | Two validators | `src/read_tools/validate.py` (both validators, `_reason` vocabulary, `VALIDATOR_NAMES`), schema `validatorName` enum, `tests/fixtures/injection/must_reject.json` and `must_be_inert.json` extended to seven classes | unit, property-based |
+| 5 | feat: add table-identifier validator | Validator | `src/read_tools/validate.py` + `_reason` tags, schema `validatorName` enum, injection classes to eight; no `native/db.py` stub — the module belongs to step 10 (F23) | unit, property-based |
+| 6 | feat: add exec.cwd_slot for argv tools | Executor argv seam | schema `argvExec.cwd_slot`, `src/read_tools/catalog.py` host cross-check (slot names a required `sandboxed-path` param, `cwd` + `cwd_slot` mutually exclusive), `L_CWD_SLOT_INVALID` in `tools/lint_catalog.py`, `cwd_slot` resolution + `lstat` directory check in `BoundedCommandRunner.run`, no audit-record change (A8) | unit |
+| 7 | feat: add git_log tool for commit history | git history tool | `src/read_tools/argv/git.py` (base-template assertion + closed append renderer), `src/read_tools/cli.py` (git branch in `CatalogCommandRunner`, registry wiring), `git_log` entry with the exhaustive §7.1 `exec.env`, `binary_allowlist` += `git`, `EXPECTED_TOOL_COUNT` 16→17 with names/linter defaults/assertions, generated-repo fixture | unit, integration |
+| 8 | feat: add git_diff tool for worktree changes | git diff tool | `git_diff` catalog entry, `--staged` / `--` append sets in `src/read_tools/argv/git.py`, `EXPECTED_TOOL_COUNT` 17→18 with expectations | unit, integration |
+| 9 | feat: add git_show tool for object contents | git show tool | `git_show` catalog entry, single positional revision append with defence-in-depth `-` refusal, `EXPECTED_TOOL_COUNT` 18→19 with expectations | unit, integration |
+| 10 | feat: add sqlite_schema tool for table listing | SQLite schema tool | `src/read_tools/native/db.py` (header verify, `mode=ro&immutable=1` URI, identifier quote-doubling helper, `wal`/`stale` flags), `cli.py` handler map entry, `sqlite_schema` catalog entry, `EXPECTED_TOOL_COUNT` 19→20 | unit, integration |
+| 11 | feat: add sqlite_table tool for row inspection | SQLite table tool | `sqlite_table` catalog entry, `cli.py` handler map entry, bound-parameter statement, per-cell 4096 cap and `cells_skipped`, `EXPECTED_TOOL_COUNT` 20→21 | unit, integration |
+| 12 | chore: pin pypdf dependency | PDF parser dependency | `pyproject.toml` (`pypdf==<resolved>`), `uv.lock` re-resolved and committed, README dependency list entry, provenance note for plan §10 | smoke |
+| 13 | feat: add read_document docx and markdown extraction | Document tool (non-PDF) | `src/read_tools/native/documents.py` (magic-first detection, ZIP inflation caps, dependency-free frontmatter subset parser), `cli.py` handler map entry, `read_document` catalog entry, `EXPECTED_TOOL_COUNT` 21→22; `.pdf` returns `E_UNSUPPORTED_FORMAT` until step 14 | unit, integration |
+| 14 | feat: add read_document pdf page extraction | PDF extraction path | `pypdf` branch in `src/read_tools/native/documents.py` (encrypted refusal, `max_pages`, deadline between pages, control-character stripping), `pages_total`/`pages_extracted` population, `null` for non-PDF (D16) | unit |
+| 15 | feat: add calculator tool | Arithmetic tool | `src/read_tools/native/compute.py` (`ast` walk, `Decimal` context `prec=34`, one frozen name table for `pi`/`e` and the 32 functions, exponent magnitude cap, decimal-string `value`), `cli.py` handler map entry, catalog entry, `EXPECTED_TOOL_COUNT` 22→23 | unit, property-based |
+| 16 | test: extend read-only proof and integration suite to 23 tools | Verification harness | `tests/test_no_write.py` + `tests/no_write_probe.py` (git repo and WAL DB in `tmp_path`, index-mtime and sidecar assertions, new forbidden-API checks, per-module `mode=ro` marker rule), `tests/test_integration.py`, poisoned-catalog cases, `scripts/check.sh` treats missing `bwrap` as a hard failure for the proof stage, final 23-tool count assertions | integration |
+| 17 | docs: document v1.1 tools, validators and residual risks | Documentation | README (23-tool table, three new validators, `E_UNSUPPORTED_FORMAT`, `cwd_slot`, `pypdf`, residual risks §15), module and handler docstrings with plan §/OpenJarvis provenance lines | unit |
 
 ## Notes
 
-**Source documents.** Primary: `docs/research/read-only-tool-catalog-plan.md`. Frozen
-reference: `docs/research/tool.py`. New spec written by this plan:
-`docs/research/denied-path-glob-semantics.md` (Step 2).
+**Source documents.** Primary: `docs/research/read-only-tool-catalog-v1.1-extension-plan.md`
+(normative for everything v1.1 adds). Predecessor: `docs/research/read-only-tool-catalog-plan.md`
+(normative for the v1 tools). Frozen: `docs/research/tool.py`. Plan §11 supplies the step
+sequence; this file only re-shapes it into the commit-by-commit contract.
 
 **Resolved planning questions.**
 
-- Granularity: one step per tool, so every handler gets its own write → test →
-  verify → commit cycle. This splits §9 Steps 7, 8, 10 into per-tool steps.
-- `src/read_tools/cli.py` has no step in §9 although §8 lists it and R12 depends on
-  `--explain`. It is now Step 25, after both argv handlers and before catalog assembly.
-- Landlock (§17, §9 Step 16) stays deferred: it is not a row here. A separate follow-up
-  plan owns it.
-- `pip-audit` needs the advisory DB, so it leaves the offline gate: `scripts/check.sh`
-  stays network-free (ruff, ruff-format, pyright, pytest, catalog linter) and the audit
-  runs as `bash scripts/check.sh --network` (documented in README, Step 30). Acceptance
-  criterion 2 is therefore met by the offline suite; criterion 2's `pip-audit` item is
-  met by the `--network` target.
-- Coverage: `--cov-fail-under=95` is enabled in `scripts/check.sh` from Step 5 onward,
-  i.e. as soon as `src/read_tools/` exists to measure. Steps 1–4 (scaffold, spec, schema,
-  linter) would otherwise fail a source-coverage gate while no source package exists.
+- **Expected tool count moves with the catalog document.** `load_catalog` passes
+  `EXPECTED_TOOL_COUNT` into the linter, and `tools/lint_catalog.py` defaults to the same number,
+  so a single upfront bump to 23 would fail `tests/test_tools_json.py` and the linter stage from
+  step 1 until the document is complete (and leaving it at 16 fails from step 7 instead). Step 1
+  therefore moves only the schema-version constants and the 31 fixture catalogs; each step that
+  appends tools to `tools/tools.json` (7, 8, 9, 10, 11, 13, 15) bumps `EXPECTED_TOOL_COUNT`,
+  `EXPECTED_TOOL_NAMES`, the linter default and the count assertions by exactly the tools it
+  adds (16→17→18→19→20→21→22→23). No step weakens the gate and every commit is green.
+- **Split of `read_document`.** Steps 13 and 14 stay separate: step 13 ships detection, ZIP caps,
+  frontmatter and the DOCX/Markdown paths while `.pdf` still returns `E_UNSUPPORTED_FORMAT`; step
+  14 flips that single behaviour once `pypdf` is pinned (step 12).
+- **Native handler count.** `tests/test_tools_json.py` moves from `len(native_handlers) == 14`
+  to `18` in the step that adds the fourth new native handler (step 15); steps 7–9 add argv
+  tools only.
+- **`docs/research/tool.py` stays frozen** and is never reformatted; it is already excluded from
+  ruff (v2 R15).
 
-**Deferred / out of scope** (from plan §11, recorded as decisions, not omissions):
-Landlock launcher; YAML config format; darwin profile; second-language catalog loader;
-`read_bytes`/base64 reads; `read_os_release`, `list_mounts`, `network_interfaces`,
-`listening_ports` (§6.1 dropped capabilities); persistent audit logs; hardlink-proof
-denylisting (T13); hosted CI.
+**Deferred / out of scope** (plan §16, recorded as decisions, not omissions): free-form SQL and
+`sqlite_query`; `git_status`, `git_blame`, `git_reflog`, `git_remote`; PDF page ranges,
+annotations, images, OCR, metadata; YAML/TOML 1.1/`.env`; network-backed fetchers; Landlock /
+`openat2` hardlink-proof denylisting; `max_file_bytes` rename (F19), bare-repository support
+(F20).
 
-**Definition of done for every step**: `bash scripts/check.sh` green, `git status`
-clean after the commit, no code from a later step included, conventional commit
-subject exactly as listed in the table.
+**Definition of done for every step**: `bash scripts/check.sh` green (ruff, `ruff format
+--check`, pyright, pytest at the 95% coverage gate, catalog linter, `bwrap` proof), `git status`
+clean after the commit, no code from a later step included, and a conventional commit subject
+exactly as listed in the table.
