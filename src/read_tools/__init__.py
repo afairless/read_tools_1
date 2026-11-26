@@ -10,8 +10,8 @@ shape it:
   before any syscall, so the JSON Schema constrains the model while the
   executor constrains reality (plan P5).
 
-Only the response envelope is implemented so far; the public API is re-exported
-here so host programs import from one place:
+The response envelope and the sandboxed path policy are implemented so far;
+the public API is re-exported here so host programs import from one place:
 
     >>> from read_tools import Envelope, ErrorCode
     >>> Envelope.failure("read_file", ErrorCode.E_PATH_REFUSED).to_dict()["error"]["code"]
@@ -31,15 +31,41 @@ from read_tools.envelope import (
     code_for_os_error,
     error_from_os_error,
 )
+from read_tools.policy import (
+    MAX_PATH_LENGTH,
+    MAX_PATTERN_LENGTH,
+    DenyMatch,
+    InvalidPattern,
+    PathRefused,
+    Policy,
+    RefusalReason,
+    denies,
+    first_deny,
+    is_valid_pattern,
+    match,
+    validate_pattern,
+)
 
 __all__ = [
     "ERRNO_TO_CODE",
     "ERROR_MESSAGES",
+    "MAX_PATH_LENGTH",
+    "MAX_PATTERN_LENGTH",
+    "DenyMatch",
     "Envelope",
     "ErrorCode",
     "ErrorPayload",
+    "InvalidPattern",
     "Meta",
+    "PathRefused",
+    "Policy",
+    "RefusalReason",
     "code_for_errno",
     "code_for_os_error",
+    "denies",
     "error_from_os_error",
+    "first_deny",
+    "is_valid_pattern",
+    "match",
+    "validate_pattern",
 ]
