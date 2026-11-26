@@ -10,10 +10,11 @@ shape it:
   before any syscall, so the JSON Schema constrains the model while the
   executor constrains reality (plan P5).
 
-The response envelope, sandboxed path policy, §7.2 parameter validators, and the
+The response envelope, sandboxed path policy, §7.2 parameter validators, the
 catalog loader (schema + linter validation, ``{cwd}``/``~`` expansion, and the
-OpenAI projection) are implemented so far; the public API is re-exported here so
-host programs import from one place:
+OpenAI projection), and the dispatch pipeline with its in-memory audit trail
+are implemented so far; the public API is re-exported here so host programs
+import from one place:
 
     >>> from read_tools import Envelope, ErrorCode
     >>> Envelope.failure("read_file", ErrorCode.E_PATH_REFUSED).to_dict()["error"]["code"]
@@ -45,6 +46,17 @@ from read_tools.envelope import (
     code_for_os_error,
     error_from_os_error,
 )
+from read_tools.executor import (
+    AUDIT_CAPACITY,
+    AuditOutcome,
+    AuditRecord,
+    CommandRunner,
+    DispatchContext,
+    ExecutionError,
+    Executor,
+    HandlerResult,
+    merge_limits,
+)
 from read_tools.policy import (
     MAX_PATH_LENGTH,
     MAX_PATTERN_LENGTH,
@@ -58,6 +70,12 @@ from read_tools.policy import (
     is_valid_pattern,
     match,
     validate_pattern,
+)
+from read_tools.registry import (
+    Handler,
+    HandlerNotFound,
+    HandlerRegistry,
+    RegistryError,
 )
 from read_tools.validate import (
     MAX_ENV_NAME_LENGTH,
@@ -78,6 +96,7 @@ from read_tools.validate import (
 )
 
 __all__ = [
+    "AUDIT_CAPACITY",
     "CWD_PLACEHOLDER",
     "DEFAULT_SCHEMA_PATH",
     "ERRNO_TO_CODE",
@@ -90,19 +109,30 @@ __all__ = [
     "MAX_SYSTEMD_UNIT_LENGTH",
     "SUPPORTED_SCHEMA_VERSION",
     "VALIDATOR_NAMES",
+    "AuditOutcome",
+    "AuditRecord",
     "Catalog",
     "CatalogError",
     "CatalogTool",
     "CatalogViolation",
+    "CommandRunner",
     "DenyMatch",
+    "DispatchContext",
     "Envelope",
     "ErrorCode",
     "ErrorPayload",
+    "ExecutionError",
+    "Executor",
+    "Handler",
+    "HandlerNotFound",
+    "HandlerRegistry",
+    "HandlerResult",
     "InvalidPattern",
     "Meta",
     "PathRefused",
     "Policy",
     "RefusalReason",
+    "RegistryError",
     "ValidationError",
     "ValidatorName",
     "code_for_errno",
@@ -115,6 +145,7 @@ __all__ = [
     "is_valid_pattern",
     "load_catalog",
     "match",
+    "merge_limits",
     "validate_bounded_int",
     "validate_enum_token",
     "validate_env_name",

@@ -1,0 +1,1131 @@
+"""Dispatch pipeline, in-memory audit trail, and envelope construction (plan §7.1).
+
+Every call — successful or rejected — runs the same ordered pipeline and exits
+through the single :meth:`Executor._finish` door:
+
+1. refuse privileged execution (``geteuid() == 0`` with the policy flag set);
+2. exact tool lookup in the already-loaded catalog;
+3. structural validation against the tool's parameter schema;
+4. default resolution (JSON Schema ``default`` is annotation-only);
+5. semantic validation through the §7.2 validator chain;
+6. effective-limit merge (tool limits may only lower ``limits_defaults``);
+7. execute: a native handler from the registry, or the injected argv runner;
+8. normalise the handler result (row 10 adds bounded argv post-processing);
+9. append an audit record to the bounded in-memory ring buffer;
+10. return a :class:`read_tools.envelope.Envelope`.
+
+The executor writes nothing (plan R6): no log files, caches, temp files, or pid
+files. Audit records live in a ``deque(maxlen=capacity)`` and can be observed
+with :meth:`Executor.get_audit` or an optional host callback. Rejections are
+audited too — they are the security-relevant events (finding B4).
+
+Audit hygiene is part of the contract. A record carries argument *names*, the
+values of ``sandboxed-path`` parameters (explicitly allowed by plan §7.1 step
+9), effective limits, counters, and machine-readable refusal reasons. It never
+carries environment values, file contents, query strings, deny patterns, or
+symlink targets. Envelope messages stay the fixed literals from
+:mod:`read_tools.envelope`; detail lives in the audit record and in the
+``details`` data object.
+
+Rows 9 and 10 split the original executor step: this module (row 9) owns the
+pipeline, registry seam, defaults, semantic checks, audit, and envelope; the
+bounded argv reader and :class:`~read_tools.executor.Deadline` arrive in row 10
+through :class:`CommandRunner`. A native handler is looked up by its logical
+catalog id in :class:`read_tools.registry.HandlerRegistry`: the catalog names a
+capability, the host decides whether it exists.
+"""
+
+from __future__ import annotations
+
+import contextlib
+import copy
+import errno
+import json
+import os
+import threading
+import time
+from collections import deque
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
+from dataclasses import dataclass, field
+from enum import StrEnum
+from typing import Any, Final, Protocol
+
+from jsonschema import Draft202012Validator
+from jsonschema.exceptions import SchemaError
+
+from read_tools.catalog import Catalog, CatalogError, CatalogTool
+from read_tools.envelope import (
+    Envelope,
+    ErrorCode,
+    ErrorPayload,
+    Meta,
+    code_for_os_error,
+)
+from read_tools.policy import PathRefused, Policy
+from read_tools.registry import HandlerRegistry
+from read_tools.validate import (
+    VALIDATOR_NAMES,
+    ValidationError,
+    validate_parameter,
+)
+
+__all__ = [
+    "AUDIT_CAPACITY",
+    "AuditOutcome",
+    "AuditRecord",
+    "CommandRunner",
+    "DispatchContext",
+    "ExecutionError",
+    "Executor",
+    "HandlerResult",
+    "merge_limits",
+]
+
+#: Default size of the in-memory audit ring buffer (plan §7.1 step 9).
+AUDIT_CAPACITY: Final = 1024
+
+#: Pipeline stages, kept as short stable strings because they are audit data.
+_STAGE_PRIVILEGE = "privilege"
+_STAGE_LOOKUP = "tool_lookup"
+_STAGE_STRUCTURE = "structure"
+_STAGE_DEFAULTS = "defaults"
+_STAGE_SEMANTIC = "semantic"
+_STAGE_LIMITS = "limits"
+_STAGE_EXECUTE = "execute"
+_STAGE_POSTPROCESS = "postprocess"
+_STAGE_RETURN = "return"
+
+#: Stages whose failure is a *rejection* (bad input) rather than an execution
+#: error. Both are audited; the distinction is useful to a host.
+_REJECTION_STAGES: Final[frozenset[str]] = frozenset(
+    {
+        _STAGE_PRIVILEGE,
+        _STAGE_LOOKUP,
+        _STAGE_STRUCTURE,
+        _STAGE_DEFAULTS,
+        _STAGE_SEMANTIC,
+        _STAGE_LIMITS,
+    }
+)
+
+
+class AuditOutcome(StrEnum):
+    """The three outcomes an audit record can describe."""
+
+    SUCCESS = "success"
+    REJECTED = "rejected"
+    ERROR = "error"
+
+
+@dataclass(frozen=True, slots=True)
+class HandlerResult:
+    """What a handler (or the future argv runner) returns to the pipeline.
+
+    A handler may return a plain mapping instead; the executor wraps it as
+    ``HandlerResult(data=mapping)``. The extra fields are the counters plan
+    §7.3 requires in ``meta`` — a vanished pid or unreadable directory must
+    never be silently dropped (finding M23) — plus optional audit measurements.
+    """
+
+    data: Any
+    truncated: bool = False
+    skipped: int = 0
+    errors: int = 0
+    bytes_out: int | None = None
+    exit_code: int | None = None
+
+    def __post_init__(self) -> None:
+        """Reject impossible counters at the boundary instead of auditing them."""
+        if not isinstance(self.truncated, bool):
+            raise TypeError("HandlerResult.truncated must be a bool")
+        for name in ("skipped", "errors"):
+            value = getattr(self, name)
+            if isinstance(value, bool) or not isinstance(value, int):
+                raise TypeError(f"HandlerResult.{name} must be an int")
+            if value < 0:
+                raise ValueError(f"HandlerResult.{name} must be non-negative")
+        if self.bytes_out is not None:
+            if isinstance(self.bytes_out, bool) or not isinstance(self.bytes_out, int):
+                raise TypeError("HandlerResult.bytes_out must be an int or None")
+            if self.bytes_out < 0:
+                raise ValueError("HandlerResult.bytes_out must be non-negative")
+        if self.exit_code is not None and (
+            isinstance(self.exit_code, bool) or not isinstance(self.exit_code, int)
+        ):
+            raise TypeError("HandlerResult.exit_code must be an int or None")
+
+
+@dataclass(frozen=True, slots=True)
+class DispatchContext:
+    """The validated inputs a native handler receives.
+
+    ``arguments`` contains only values that passed structural and semantic
+    validation, with defaults applied; a ``sandboxed-path`` value is the
+    normalized absolute path the component-wise ``lstat`` walk visited (plan
+    R5/T11). ``limits`` is the merged effective cap set. Row 10 adds a
+    cooperative ``Deadline`` to this context without changing handler shape.
+    """
+
+    tool: str
+    arguments: Mapping[str, Any]
+    limits: Mapping[str, int]
+    policy: Policy
+    handler_id: str | None = None
+
+    def __post_init__(self) -> None:
+        """Detach the mutable members so a handler cannot poison the audit."""
+        object.__setattr__(self, "arguments", copy.deepcopy(dict(self.arguments)))
+        object.__setattr__(self, "limits", dict(self.limits))
+
+
+class CommandRunner(Protocol):
+    """Execution seam for ``exec.kind == "argv"`` tools.
+
+    Row 9 defines the seam; row 10 supplies the bounded ``Popen`` reader. The
+    runner receives the catalog tool (its fixed argv template, slots, env,
+    cwd) and the already-validated context, so no raw model value ever reaches
+    ``subprocess`` unfiltered.
+    """
+
+    def run(
+        self,
+        tool: CatalogTool,
+        context: DispatchContext,
+    ) -> HandlerResult | Mapping[str, Any]:
+        """Execute ``tool`` with ``context`` and return its result."""
+        ...
+
+
+class ExecutionError(Exception):
+    """A handler needs to fail with a specific plan error code.
+
+    Handler rows use this to return domain failures (``E_PARSE_FAILED``,
+    ``E_BINARY_MISSING``) without constructing envelopes or reaching into the
+    audit buffer. ``reason``/``detail`` are auditable machine-readable data;
+    neither is spliced into the fixed wire message (plan §7.3).
+    """
+
+    def __init__(
+        self,
+        code: ErrorCode,
+        *,
+        reason: str,
+        detail: str | None = None,
+        details: Mapping[str, Any] | None = None,
+    ) -> None:
+        if not isinstance(code, ErrorCode):
+            raise TypeError("ExecutionError.code must be an ErrorCode")
+        self.code = code
+        self.reason = reason
+        self.detail = detail
+        self.details = dict(details) if details is not None else None
+        super().__init__(f"{code.value}: {reason}")
+
+
+class _Rejection(Exception):
+    """Internal control flow: one pipeline refusal with its audit diagnostics."""
+
+    def __init__(
+        self,
+        code: ErrorCode,
+        *,
+        stage: str,
+        validator: str,
+        reason: str,
+        detail: str | None = None,
+        details: Mapping[str, Any] | None = None,
+    ) -> None:
+        self.code = code
+        self.stage = stage
+        self.validator = validator
+        self.reason = reason
+        self.detail = detail
+        self.details = dict(details) if details is not None else None
+        super().__init__(f"{stage}:{validator}:{reason}")
+
+    @property
+    def outcome(self) -> AuditOutcome:
+        """Return ``rejected`` for validation refusals, ``error`` otherwise."""
+        if self.stage in _REJECTION_STAGES:
+            return AuditOutcome.REJECTED
+        return AuditOutcome.ERROR
+
+
+@dataclass(frozen=True, slots=True)
+class AuditRecord:
+    """One in-memory audit entry (plan §7.1 step 9).
+
+    ``timestamp`` is a start-of-call :func:`time.monotonic` reading, so records
+    are comparable without a wall clock. ``validator`` names the rule that
+    rejected the call (``sandboxed-path``, ``structural``, ``privilege`` …);
+    ``reason`` is its machine-readable category. ``paths`` is the only place an
+    argument *value* is retained, and only for ``sandboxed-path`` parameters.
+
+    There is deliberately no field for environment values, file contents, query
+    strings, deny patterns, or symlink targets.
+    """
+
+    call_id: int
+    timestamp: float
+    tool: str
+    outcome: AuditOutcome
+    stage: str
+    error_code: ErrorCode | None = None
+    validator: str | None = None
+    reason: str | None = None
+    detail: str | None = None
+    effective_limits: Mapping[str, int] = field(default_factory=dict)
+    duration_ms: int = 0
+    exit_code: int | None = None
+    bytes_out: int | None = None
+    skipped: int = 0
+    errors: int = 0
+    argument_names: tuple[str, ...] = ()
+    paths: Mapping[str, str] = field(default_factory=dict)
+
+    def __post_init__(self) -> None:
+        """Freeze the mutable members and check the counter invariants."""
+        object.__setattr__(self, "effective_limits", dict(self.effective_limits))
+        object.__setattr__(self, "argument_names", tuple(self.argument_names))
+        object.__setattr__(self, "paths", dict(self.paths))
+        for name in ("call_id", "duration_ms", "skipped", "errors"):
+            value = getattr(self, name)
+            if isinstance(value, bool) or not isinstance(value, int):
+                raise TypeError(f"audit.{name} must be an int")
+            if value < 0:
+                raise ValueError(f"audit.{name} must be non-negative")
+
+    def to_dict(self) -> dict[str, Any]:
+        """Return the JSON-ready audit projection used by hosts and ``--explain``."""
+        return {
+            "call_id": self.call_id,
+            "timestamp": self.timestamp,
+            "tool": self.tool,
+            "outcome": str(self.outcome),
+            "stage": self.stage,
+            "error_code": None if self.error_code is None else str(self.error_code),
+            "validator": self.validator,
+            "reason": self.reason,
+            "detail": self.detail,
+            "effective_limits": dict(self.effective_limits),
+            "duration_ms": self.duration_ms,
+            "exit_code": self.exit_code,
+            "bytes_out": self.bytes_out,
+            "skipped": self.skipped,
+            "errors": self.errors,
+            "argument_names": list(self.argument_names),
+            "paths": dict(self.paths),
+        }
+
+
+@dataclass(slots=True)
+class _CallState:
+    """Mutable per-call bookkeeping for the single ``_finish`` door."""
+
+    supplied_arguments: Mapping[str, Any]
+    tool: str = ""
+    catalog_tool: CatalogTool | None = None
+    arguments: Mapping[str, Any] | None = None
+    limits: Mapping[str, int] = field(default_factory=dict)
+    stage: str = _STAGE_PRIVILEGE
+    validator: str = "privilege"
+
+
+def merge_limits(
+    defaults: Mapping[str, int],
+    overrides: Mapping[str, int],
+) -> dict[str, int]:
+    """Merge tool ``limits`` over ``limits_defaults``, taking ``min`` per key.
+
+    Plan §7.1 step 6 / §5.4: a per-tool limit may only *lower* a default. The
+    catalog loader already refuses a higher value, but taking ``min`` here means
+    a catalog mutated after load still cannot widen a cap. Keys present only in
+    ``overrides`` are carried through (the schema restricts the key set).
+    """
+    merged: dict[str, int] = {}
+    for key, value in defaults.items():
+        if isinstance(key, str) and _is_int(value):
+            merged[key] = value
+    for key, value in overrides.items():
+        if not isinstance(key, str) or not _is_int(value):
+            continue
+        default = merged.get(key)
+        merged[key] = value if default is None else min(value, default)
+    return merged
+
+
+class Executor:
+    """Reference dispatch pipeline over one already-loaded :class:`Catalog`.
+
+    The catalog is never re-read mid-call, so a catalog swap cannot race a
+    dispatch (plan §7.1). Reloading is an explicit host action that constructs
+    a new :class:`Executor` around a new catalog.
+    """
+
+    __slots__ = (
+        "_audit",
+        "_audit_callback",
+        "_audit_capacity",
+        "_call_counter",
+        "_clock",
+        "_command_runner",
+        "_geteuid",
+        "_lock",
+        "_registry",
+        "catalog",
+    )
+
+    def __init__(
+        self,
+        catalog: Catalog,
+        registry: HandlerRegistry | None = None,
+        *,
+        command_runner: CommandRunner | None = None,
+        audit_capacity: int = AUDIT_CAPACITY,
+        audit_callback: Callable[[AuditRecord], None] | None = None,
+        clock: Callable[[], float] | None = None,
+        geteuid: Callable[[], int] | None = None,
+    ) -> None:
+        """Create an executor around ``catalog`` and a handler registry."""
+        if isinstance(audit_capacity, bool) or not isinstance(audit_capacity, int):
+            raise TypeError("audit_capacity must be an int")
+        if audit_capacity < 1:
+            raise ValueError("audit_capacity must be at least 1")
+        if audit_callback is not None and not callable(audit_callback):
+            raise TypeError("audit_callback must be callable or None")
+        if clock is not None and not callable(clock):
+            raise TypeError("clock must be callable or None")
+        if geteuid is not None and not callable(geteuid):
+            raise TypeError("geteuid must be callable or None")
+        if command_runner is not None and not callable(getattr(command_runner, "run", None)):
+            raise TypeError("command_runner must provide a callable run()")
+
+        self.catalog = catalog
+        self._registry = registry if registry is not None else HandlerRegistry()
+        self._command_runner = command_runner
+        self._audit: deque[AuditRecord] = deque(maxlen=audit_capacity)
+        self._audit_capacity = audit_capacity
+        self._audit_callback = audit_callback
+        self._clock = clock if clock is not None else time.monotonic
+        self._geteuid = geteuid
+        self._lock = threading.RLock()
+        self._call_counter = 0
+
+    @property
+    def registry(self) -> HandlerRegistry:
+        """Return the handler registry this executor dispatches through."""
+        return self._registry
+
+    @property
+    def audit_capacity(self) -> int:
+        """Return the fixed size of the audit ring buffer."""
+        return self._audit_capacity
+
+    def get_audit(self) -> tuple[AuditRecord, ...]:
+        """Return a snapshot of the audit ring buffer, oldest first.
+
+        The tuple is a copy: a host cannot mutate the executor's records, and
+        records falling out of the bounded buffer stay gone (plan R6).
+        """
+        with self._lock:
+            return tuple(self._audit)
+
+    def clear_audit(self) -> None:
+        """Drop every buffered record without resetting the call counter."""
+        with self._lock:
+            self._audit.clear()
+
+    def dispatch(self, name: str, arguments: Mapping[str, Any] | None = None) -> Envelope:
+        """Run one tool call through the plan §7.1 pipeline.
+
+        ``arguments`` is the model-supplied argument object. Every failure —
+        unknown tool, unknown key, refused path, missing handler, handler
+        exception — returns an :class:`Envelope` and appends exactly one audit
+        record. This method never raises for ordinary tool failures.
+        """
+        call_id, started = self._begin_call()
+        tool_name = name if isinstance(name, str) and name else "<invalid>"
+        supplied: Mapping[str, Any] = arguments if isinstance(arguments, Mapping) else {}
+        state = _CallState(
+            supplied_arguments=supplied,
+            tool=tool_name,
+            limits=dict(self.catalog.limits_defaults),
+        )
+
+        try:
+            result = self._run_pipeline(name, arguments, state)
+        except _Rejection as rejection:
+            return self._finish(call_id, started, state, rejection=rejection)
+        except ExecutionError as exc:
+            rejection = _Rejection(
+                exc.code,
+                stage=_STAGE_EXECUTE,
+                validator="handler",
+                reason=exc.reason,
+                detail=exc.detail,
+                details=exc.details,
+            )
+            return self._finish(call_id, started, state, rejection=rejection)
+        except ValidationError as exc:
+            rejection = _Rejection(
+                exc.code,
+                stage=_STAGE_SEMANTIC,
+                validator=exc.validator,
+                reason=exc.reason,
+                detail=exc.detail,
+                details={"argument": exc.parameter, "validator": exc.validator},
+            )
+            return self._finish(call_id, started, state, rejection=rejection)
+        except PathRefused as exc:
+            rejection = _Rejection(
+                ErrorCode.E_PATH_REFUSED,
+                stage=_STAGE_SEMANTIC,
+                validator="sandboxed-path",
+                reason=exc.reason.value,
+                detail=exc.detail,
+            )
+            return self._finish(call_id, started, state, rejection=rejection)
+        except CatalogError as exc:
+            rejection = _Rejection(
+                exc.code,
+                stage=_STAGE_EXECUTE,
+                validator="catalog",
+                reason=exc.reason,
+                detail=exc.detail,
+                details=exc.to_payload().details,
+            )
+            return self._finish(call_id, started, state, rejection=rejection)
+        except OSError as exc:
+            code = code_for_os_error(exc)
+            rejection = _Rejection(
+                code,
+                stage=_STAGE_EXECUTE,
+                validator="handler",
+                reason=_errno_reason(exc),
+            )
+            return self._finish(call_id, started, state, rejection=rejection)
+        except Exception as exc:
+            # A handler may only fail through a plan code. Anything else is a
+            # bug and becomes E_INTERNAL; the audit keeps the class name, never
+            # ``str(exc)``, which could echo file content or a path.
+            rejection = _Rejection(
+                ErrorCode.E_INTERNAL,
+                stage=_STAGE_EXECUTE,
+                validator="handler",
+                reason=type(exc).__name__,
+            )
+            return self._finish(call_id, started, state, rejection=rejection)
+
+        return self._finish(call_id, started, state, result=result)
+
+    def call(self, name: str, arguments: Mapping[str, Any] | None = None) -> Envelope:
+        """Alias for :meth:`dispatch`, matching the plan's "call" vocabulary."""
+        return self.dispatch(name, arguments)
+
+    # ------------------------------------------------------------------
+    # Pipeline
+    # ------------------------------------------------------------------
+
+    def _run_pipeline(
+        self,
+        name: object,
+        arguments: object,
+        state: _CallState,
+    ) -> HandlerResult:
+        """Execute pipeline steps 1-8 and return the normalised handler result."""
+        state.stage = _STAGE_PRIVILEGE
+        state.validator = "privilege"
+        geteuid = self._geteuid if self._geteuid is not None else os.geteuid
+        if self.catalog.deny_when_running_as_root and geteuid() == 0:
+            raise _Rejection(
+                ErrorCode.E_PRIVILEGED,
+                stage=state.stage,
+                validator=state.validator,
+                reason="euid_is_root",
+            )
+
+        state.stage = _STAGE_LOOKUP
+        state.validator = "tool-lookup"
+        tool = self.catalog.tool(name) if isinstance(name, str) else None
+        if tool is None:
+            raise _Rejection(
+                ErrorCode.E_UNKNOWN_TOOL,
+                stage=state.stage,
+                validator=state.validator,
+                reason="unknown_tool",
+            )
+        state.tool = tool.name
+        state.catalog_tool = tool
+        state.limits = merge_limits(self.catalog.limits_defaults, tool.limits)
+
+        state.stage = _STAGE_STRUCTURE
+        state.validator = "structural"
+        validated = _validate_structure(tool, arguments)
+
+        state.stage = _STAGE_DEFAULTS
+        state.validator = "defaults"
+        resolved = _apply_defaults(validated, tool.parameters)
+        state.arguments = resolved
+
+        state.stage = _STAGE_SEMANTIC
+        _validate_semantics(
+            tool,
+            resolved,
+            limits=state.limits,
+            policy=self.catalog.policy,
+            denied_env_patterns=self.catalog.denied_env_patterns,
+            state=state,
+        )
+
+        state.stage = _STAGE_LIMITS
+        state.validator = "limits"
+        # The merge itself is deterministic and cannot fail for a loaded
+        # catalog; re-checking keeps a post-load mutation from widening a cap.
+        if any(
+            key in tool.limits
+            and key in self.catalog.limits_defaults
+            and tool.limits[key] > self.catalog.limits_defaults[key]
+            for key in tool.limits
+        ):
+            raise _Rejection(
+                ErrorCode.E_INVALID_CATALOG,
+                stage=state.stage,
+                validator=state.validator,
+                reason="limit_exceeds_default",
+            )
+
+        state.stage = _STAGE_EXECUTE
+        state.validator = "handler"
+        raw = self._execute(tool, resolved, state.limits)
+
+        state.stage = _STAGE_POSTPROCESS
+        state.validator = "postprocess"
+        return _normalise_result(raw)
+
+    def _execute(
+        self,
+        tool: CatalogTool,
+        arguments: Mapping[str, Any],
+        limits: Mapping[str, int],
+    ) -> HandlerResult | Mapping[str, Any]:
+        """Dispatch to a native handler or the injected argv runner (step 7)."""
+        context = DispatchContext(
+            tool=tool.name,
+            arguments=arguments,
+            limits=limits,
+            policy=self.catalog.policy,
+            handler_id=tool.handler,
+        )
+        if tool.exec_kind == "argv":
+            if self._command_runner is None:
+                raise ExecutionError(
+                    ErrorCode.E_INTERNAL,
+                    reason="command_runner_unavailable",
+                )
+            return self._command_runner.run(tool, context)
+
+        handler_id = tool.handler
+        if not handler_id:
+            raise ExecutionError(ErrorCode.E_INTERNAL, reason="handler_id_missing")
+        handler = self._registry.get(handler_id)
+        if handler is None:
+            raise ExecutionError(
+                ErrorCode.E_INTERNAL,
+                reason="handler_not_registered",
+                detail=handler_id,
+            )
+        return handler(context)
+
+    # ------------------------------------------------------------------
+    # The single exit
+    # ------------------------------------------------------------------
+
+    def _begin_call(self) -> tuple[int, float]:
+        """Allocate a call id and a monotonic start timestamp atomically."""
+        with self._lock:
+            self._call_counter += 1
+            call_id = self._call_counter
+        return call_id, self._clock()
+
+    def _finish(
+        self,
+        call_id: int,
+        started: float,
+        state: _CallState,
+        *,
+        result: HandlerResult | None = None,
+        rejection: _Rejection | None = None,
+    ) -> Envelope:
+        """Build the envelope, append the audit record, and return the envelope."""
+        if rejection is not None and result is not None:
+            raise ValueError("a call cannot both succeed and be rejected")
+        if rejection is None and result is None:
+            raise ValueError("a call must have a result or a rejection")
+
+        duration_ms = _duration_ms(self._clock() - started)
+        arguments = state.arguments if state.arguments is not None else state.supplied_arguments
+        argument_names = tuple(key for key in arguments if isinstance(key, str))
+        paths = _path_values(state.catalog_tool, arguments)
+
+        if result is not None:
+            audit = AuditRecord(
+                call_id=call_id,
+                timestamp=started,
+                tool=state.tool,
+                outcome=AuditOutcome.SUCCESS,
+                stage=_STAGE_RETURN,
+                effective_limits=state.limits,
+                duration_ms=duration_ms,
+                exit_code=result.exit_code,
+                bytes_out=(
+                    result.bytes_out if result.bytes_out is not None else _payload_size(result.data)
+                ),
+                skipped=result.skipped,
+                errors=result.errors,
+                argument_names=argument_names,
+                paths=paths,
+            )
+            meta = Meta(
+                truncated=result.truncated,
+                duration_ms=duration_ms,
+                limits_applied=state.limits,
+                skipped=result.skipped,
+                errors=result.errors,
+            )
+            envelope = Envelope.success(state.tool, result.data, meta)
+        else:
+            assert rejection is not None
+            payload = ErrorPayload.for_code(rejection.code, rejection.details)
+            audit = AuditRecord(
+                call_id=call_id,
+                timestamp=started,
+                tool=state.tool,
+                outcome=rejection.outcome,
+                stage=rejection.stage,
+                error_code=rejection.code,
+                validator=rejection.validator,
+                reason=rejection.reason,
+                detail=rejection.detail,
+                effective_limits=state.limits,
+                duration_ms=duration_ms,
+                argument_names=argument_names,
+                paths=paths,
+            )
+            meta = Meta(duration_ms=duration_ms, limits_applied=state.limits)
+            envelope = Envelope.failure(state.tool, payload, meta)
+
+        self._append_audit(audit)
+        return envelope
+
+    def _append_audit(self, record: AuditRecord) -> None:
+        """Append ``record`` to the ring buffer and notify the optional callback."""
+        with self._lock:
+            self._audit.append(record)
+            callback = self._audit_callback
+        if callback is None:
+            return
+        with contextlib.suppress(Exception):
+            callback(record)
+
+
+# ---------------------------------------------------------------------------
+# Structural validation (step 3)
+# ---------------------------------------------------------------------------
+
+
+def _validate_structure(tool: CatalogTool, arguments: object) -> dict[str, Any]:
+    """Validate shape, unknown keys, required keys, and validator names.
+
+    Returns a shallow copy of the argument object. JSON Schema is used for the
+    keyword checks the catalog publishes (type, range, enum, pattern, lengths);
+    object-level unknown/required keys are checked here so the offending key is
+    exact and deterministic, including in nested objects.
+    """
+    if not isinstance(arguments, Mapping):
+        raise _structure_rejection("arguments_not_object")
+    for key in arguments:
+        if not isinstance(key, str):
+            raise _structure_rejection("argument_name_not_string")
+
+    _check_object_constraints(arguments, tool.parameters, "")
+    _check_implemented_validators(tool.parameters)
+
+    try:
+        Draft202012Validator.check_schema(tool.parameters)
+        validator = Draft202012Validator(tool.parameters)
+        errors = sorted(
+            validator.iter_errors(dict(arguments)),
+            key=lambda error: (
+                tuple(str(part) for part in error.absolute_path),
+                str(error.validator or ""),
+            ),
+        )
+    except SchemaError:
+        raise _Rejection(
+            ErrorCode.E_INTERNAL,
+            stage=_STAGE_STRUCTURE,
+            validator="structural",
+            reason="invalid_parameter_schema",
+        ) from None
+
+    if not errors:
+        return dict(arguments)
+
+    error = errors[0]
+    argument = _error_argument(error)
+    reason = str(error.validator or "schema")
+    raise _Rejection(
+        ErrorCode.E_INVALID_ARGUMENT,
+        stage=_STAGE_STRUCTURE,
+        validator="structural",
+        reason=reason,
+        details={"argument": argument, "reason": reason},
+    )
+
+
+def _check_object_constraints(
+    value: object,
+    schema: Mapping[str, Any],
+    prefix: str,
+) -> None:
+    """Reject unknown/missing keys recursively so the audit names the key."""
+    if not isinstance(value, Mapping):
+        return
+    properties = _properties(schema)
+    additional = schema.get("additionalProperties")
+    if additional is False:
+        for key in value:
+            if key not in properties:
+                raise _structure_rejection("unknown_key", _join(prefix, str(key)))
+    required = schema.get("required")
+    if isinstance(required, list):
+        for name in required:
+            if isinstance(name, str) and name not in value:
+                raise _structure_rejection("missing_required", _join(prefix, name))
+    for name, subschema in properties.items():
+        if name in value:
+            _check_object_constraints(value[name], subschema, _join(prefix, name))
+    if isinstance(additional, Mapping):
+        for key, item in value.items():
+            if key not in properties:
+                _check_object_constraints(item, additional, _join(prefix, str(key)))
+
+
+def _check_implemented_validators(schema: Mapping[str, Any]) -> None:
+    """Refuse any ``x-validator`` this host does not implement (plan §7.1 step 3)."""
+    for path, subschema in _walk_schema(schema, ""):
+        validator = subschema.get("x-validator")
+        if isinstance(validator, str) and validator not in VALIDATOR_NAMES:
+            raise _Rejection(
+                ErrorCode.E_INVALID_ARGUMENT,
+                stage=_STAGE_STRUCTURE,
+                validator="structural",
+                reason="unimplemented_validator",
+                details={"argument": path or None, "validator": validator},
+            )
+
+
+def _error_argument(error: Any) -> str | None:
+    """Return the dotted argument path for a ``jsonschema`` error, if any."""
+    parts = [str(part) for part in error.absolute_path]
+    if parts:
+        return ".".join(parts)
+    if error.validator == "required" and isinstance(error.instance, Mapping):
+        wanted = error.validator_value
+        if isinstance(wanted, list):
+            missing = sorted(
+                name for name in wanted if isinstance(name, str) and name not in error.instance
+            )
+            if missing:
+                return missing[0]
+    return None
+
+
+def _structure_rejection(reason: str, argument: str | None = None) -> _Rejection:
+    """Build a structural ``E_INVALID_ARGUMENT`` rejection with audit details."""
+    details: dict[str, Any] = {"reason": reason}
+    if argument is not None:
+        details["argument"] = argument
+    return _Rejection(
+        ErrorCode.E_INVALID_ARGUMENT,
+        stage=_STAGE_STRUCTURE,
+        validator="structural",
+        reason=reason,
+        details=details,
+    )
+
+
+# ---------------------------------------------------------------------------
+# Default resolution (step 4)
+# ---------------------------------------------------------------------------
+
+
+def _apply_defaults(value: object, schema: Mapping[str, Any]) -> Any:
+    """Recursively apply JSON Schema ``default`` values to absent properties.
+
+    The loader already proved every default satisfies its own constraints, so
+    this only fills gaps; it never overrides a supplied value and never mutates
+    the caller's argument object.
+    """
+    if isinstance(value, Mapping):
+        result: dict[Any, Any] = {key: copy.deepcopy(item) for key, item in value.items()}
+        properties = _properties(schema)
+        for name, subschema in properties.items():
+            if name not in result and "default" in subschema:
+                result[name] = copy.deepcopy(subschema["default"])
+            if name in result:
+                result[name] = _apply_defaults(result[name], subschema)
+        additional = schema.get("additionalProperties")
+        if isinstance(additional, Mapping):
+            for key in tuple(result):
+                if key not in properties:
+                    result[key] = _apply_defaults(result[key], additional)
+        return result
+    if isinstance(value, list):
+        items = schema.get("items")
+        if isinstance(items, Mapping):
+            return [_apply_defaults(item, items) for item in value]
+    return copy.deepcopy(value)
+
+
+# ---------------------------------------------------------------------------
+# Semantic validation (step 5)
+# ---------------------------------------------------------------------------
+
+
+def _validate_semantics(
+    tool: CatalogTool,
+    arguments: dict[str, Any],
+    *,
+    limits: Mapping[str, int],
+    policy: Policy,
+    denied_env_patterns: Iterable[str],
+    state: _CallState,
+) -> None:
+    """Run the §7.2 validator chain over every supplied parameter.
+
+    The returned value replaces the argument in place. For ``sandboxed-path``
+    that is the normalized, component-checked absolute path a handler may open;
+    for every other validator the value is byte-identical to the input.
+    """
+    _validate_object(tool.parameters, arguments, "", limits, policy, denied_env_patterns, state)
+
+
+def _validate_object(
+    schema: Mapping[str, Any],
+    value: dict[str, Any],
+    prefix: str,
+    limits: Mapping[str, int],
+    policy: Policy,
+    denied_env_patterns: Iterable[str],
+    state: _CallState,
+) -> None:
+    """Validate one object's named parameters and descend into nested objects."""
+    properties = _properties(schema)
+    for name, subschema in properties.items():
+        if name not in value:
+            continue
+        path = _join(prefix, name)
+        validator = subschema.get("x-validator")
+        if isinstance(validator, str):
+            state.stage = _STAGE_SEMANTIC
+            state.validator = validator
+            try:
+                value[name] = validate_parameter(
+                    path,
+                    value[name],
+                    validator=validator,
+                    policy=policy,
+                    denied_env_patterns=denied_env_patterns,
+                    minimum=_schema_int(subschema, "minimum"),
+                    maximum=_schema_int(subschema, "maximum"),
+                    caps=_caps_for(name, limits),
+                    enum=_schema_enum(subschema),
+                )
+            except ValidationError as exc:
+                raise _Rejection(
+                    exc.code,
+                    stage=state.stage,
+                    validator=exc.validator,
+                    reason=exc.reason,
+                    detail=exc.detail,
+                    details={"argument": exc.parameter, "validator": exc.validator},
+                ) from None
+        elif isinstance(value[name], Mapping):
+            nested = dict(value[name])
+            _validate_object(
+                subschema,
+                nested,
+                path,
+                limits,
+                policy,
+                denied_env_patterns,
+                state,
+            )
+            value[name] = nested
+        elif isinstance(value[name], list):
+            items = subschema.get("items")
+            if isinstance(items, Mapping):
+                value[name] = [
+                    _validate_array_item(
+                        item,
+                        items,
+                        f"{path}[{index}]",
+                        limits,
+                        policy,
+                        denied_env_patterns,
+                        state,
+                    )
+                    for index, item in enumerate(value[name])
+                ]
+
+
+def _validate_array_item(
+    item: object,
+    schema: Mapping[str, Any],
+    path: str,
+    limits: Mapping[str, int],
+    policy: Policy,
+    denied_env_patterns: Iterable[str],
+    state: _CallState,
+) -> object:
+    """Validate one array item; object items recurse, scalar items pass through."""
+    if isinstance(item, Mapping):
+        materialised = dict(item)
+        _validate_object(
+            schema,
+            materialised,
+            path,
+            limits,
+            policy,
+            denied_env_patterns,
+            state,
+        )
+        return materialised
+    return item
+
+
+def _caps_for(parameter: str, limits: Mapping[str, int]) -> tuple[int, ...]:
+    """Return effective-limit caps that apply to an integer parameter by name.
+
+    The plan's §5.4 limit keys and the §6 tool parameters share vocabulary for
+    ``max_depth``, ``max_matches``, ``max_visited``, ``deadline_seconds`` and
+    ``timeout_seconds``; those exact names are intersected here. Result-shape
+    limits (``max_entries``/``max_lines``) are enforced by the handlers that
+    materialise those shapes, because one ``limit`` parameter means different
+    things to different tools.
+    """
+    cap = limits.get(parameter)
+    return () if cap is None else (cap,)
+
+
+# ---------------------------------------------------------------------------
+# Result normalisation (row 9's part of step 8)
+# ---------------------------------------------------------------------------
+
+
+def _normalise_result(raw: object) -> HandlerResult:
+    """Wrap a raw handler mapping as :class:`HandlerResult`, or reject it."""
+    if isinstance(raw, HandlerResult):
+        return raw
+    if isinstance(raw, Mapping):
+        return HandlerResult(data=raw)
+    raise _Rejection(
+        ErrorCode.E_INTERNAL,
+        stage=_STAGE_POSTPROCESS,
+        validator="postprocess",
+        reason="handler_result_not_mapping",
+    )
+
+
+# ---------------------------------------------------------------------------
+# Small helpers
+# ---------------------------------------------------------------------------
+
+
+def _properties(schema: Mapping[str, Any]) -> dict[str, Mapping[str, Any]]:
+    """Return the mapping-valued ``properties`` of ``schema``."""
+    raw = schema.get("properties")
+    if not isinstance(raw, Mapping):
+        return {}
+    return {
+        name: subschema
+        for name, subschema in raw.items()
+        if isinstance(name, str) and isinstance(subschema, Mapping)
+    }
+
+
+def _walk_schema(
+    schema: Mapping[str, Any],
+    path: str,
+) -> Iterator[tuple[str, Mapping[str, Any]]]:
+    """Yield ``(dotted_path, subschema)`` for a schema and its descendants."""
+    yield path, schema
+    for name, subschema in _properties(schema).items():
+        yield from _walk_schema(subschema, _join(path, name))
+    items = schema.get("items")
+    if isinstance(items, Mapping):
+        yield from _walk_schema(items, f"{path}[]" if path else "[]")
+    additional = schema.get("additionalProperties")
+    if isinstance(additional, Mapping):
+        yield from _walk_schema(additional, f"{path}.*" if path else "*")
+
+
+def _path_values(tool: CatalogTool | None, arguments: Mapping[str, Any]) -> dict[str, str]:
+    """Return the path-typed argument values allowed into the audit record."""
+    if tool is None:
+        return {}
+    paths: dict[str, str] = {}
+    for name, subschema in _properties(tool.parameters).items():
+        if subschema.get("x-validator") != "sandboxed-path":
+            continue
+        value = arguments.get(name)
+        if isinstance(value, str):
+            paths[name] = value
+    return paths
+
+
+def _payload_size(data: object) -> int | None:
+    """Return the JSON-encoded size of ``data``, or ``None`` if not encodable."""
+    try:
+        return len(json.dumps(data, ensure_ascii=False).encode("utf-8"))
+    except (TypeError, ValueError):
+        return None
+
+
+def _duration_ms(seconds: float) -> int:
+    """Convert a non-negative monotonic duration to whole milliseconds."""
+    return max(0, int(seconds * 1000))
+
+
+def _errno_reason(exc: OSError) -> str:
+    """Return a fixed errno symbol for the audit trail (never ``str(exc)``)."""
+    if exc.errno is None:
+        return "os_error"
+    return errno.errorcode.get(exc.errno, "os_error")
+
+
+def _schema_int(schema: Mapping[str, Any], key: str) -> int | None:
+    """Return an integer bound from ``schema``; JSON booleans are not integers."""
+    value = schema.get(key)
+    if isinstance(value, int) and not isinstance(value, bool):
+        return value
+    return None
+
+
+def _schema_enum(schema: Mapping[str, Any]) -> tuple[str, ...]:
+    """Return the string members of a schema ``enum`` in declaration order."""
+    raw = schema.get("enum")
+    if not isinstance(raw, Sequence) or isinstance(raw, (str, bytes)):
+        return ()
+    return tuple(item for item in raw if isinstance(item, str))
+
+
+def _join(prefix: str, name: str) -> str:
+    """Join a dotted parameter path without a leading separator."""
+    return f"{prefix}.{name}" if prefix else name
+
+
+def _is_int(value: object) -> bool:
+    """Return whether ``value`` is a JSON integer (``bool`` excluded)."""
+    return isinstance(value, int) and not isinstance(value, bool)
