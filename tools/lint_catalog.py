@@ -30,6 +30,9 @@ Rule codes (plan section 5.7):
 ``L_SLOT_VALIDATOR_MISMATCH``
     A slot's ``from`` is not a required parameter, or its validator differs
     from that parameter's ``x-validator``.
+``L_CWD_SLOT_INVALID``
+    An argv tool's ``cwd_slot`` is not a required ``sandboxed-path`` parameter,
+    or the tool declares both ``cwd`` and ``cwd_slot`` (v1.1 section 3.1).
 ``L_FORBIDDEN_PARAM_NAME``
     A top-level parameter is named like a shell command, flag list, or options
     bag (belt-and-braces with the schema).
@@ -272,6 +275,7 @@ def _lint_argv_execution(
     slots = _mapping(execution.get("slots"))
     if slots is not None:
         violations.extend(_lint_slots(slots, parameters, base))
+    violations.extend(_lint_cwd_slot(execution, parameters, base))
     return violations
 
 
@@ -345,6 +349,54 @@ def _lint_slots(
                     f"parameters.{source}.x-validator {parameter_validator!r}",
                 )
             )
+    return violations
+
+
+def _lint_cwd_slot(
+    execution: Mapping[str, Any],
+    parameters: Mapping[str, Any] | None,
+    base: str,
+) -> list[Violation]:
+    """Require ``cwd_slot`` to name a required ``sandboxed-path`` parameter."""
+    slot = execution.get("cwd_slot")
+    if slot is None:
+        return []
+    path = f"{base}.exec.cwd_slot"
+    violations: list[Violation] = []
+
+    if "cwd" in execution:
+        violations.append(
+            Violation(
+                "L_CWD_SLOT_INVALID",
+                path,
+                "cwd and cwd_slot are mutually exclusive; the child directory must have "
+                "exactly one source",
+            )
+        )
+
+    if not isinstance(slot, str) or not slot:
+        violations.append(
+            Violation(
+                "L_CWD_SLOT_INVALID",
+                path,
+                "cwd_slot must be a non-empty string naming a parameter",
+            )
+        )
+        return violations
+
+    required = parameters.get("required") if parameters is not None else None
+    properties = _mapping(parameters.get("properties")) if parameters is not None else None
+    parameter = _mapping(properties.get(slot)) if properties is not None else None
+    validator = parameter.get("x-validator") if parameter is not None else None
+    if slot not in _string_set(required) or validator != "sandboxed-path":
+        violations.append(
+            Violation(
+                "L_CWD_SLOT_INVALID",
+                path,
+                f"cwd_slot {slot!r} must name a required parameter whose "
+                "x-validator is 'sandboxed-path'",
+            )
+        )
     return violations
 
 

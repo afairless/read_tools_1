@@ -49,6 +49,7 @@ import os
 import re
 import select
 import shutil
+import stat
 import subprocess
 import threading
 import time
@@ -410,7 +411,8 @@ class BoundedCommandRunner:
     """The plan §7.5 argv executor: bounded output, bounded time, no shell.
 
     The child is started with ``shell=False``, ``stdin=DEVNULL``,
-    ``stdout``/``stderr`` pipes, ``cwd="/"``, an explicit environment,
+    ``stdout``/``stderr`` pipes, ``cwd="/"`` (or the directory resolved from
+    the tool's ``exec.cwd_slot``), an explicit environment,
     ``start_new_session=True`` and ``close_fds=True``. Output is read
     incrementally in 64 KiB chunks with :func:`os.read`, never buffered by
     :func:`subprocess.run`/``capture_output`` (finding B5). The child is
@@ -505,6 +507,7 @@ class BoundedCommandRunner:
         deadline = Deadline(timeout_seconds, clock=self._clock)
         if deadline.expired:
             raise ExecutionError(ErrorCode.E_TIMEOUT, reason="timeout")
+        cwd = self._resolve_cwd(tool, context)
 
         try:
             process = self._popen(
@@ -514,7 +517,7 @@ class BoundedCommandRunner:
                 stdin=subprocess.DEVNULL,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
-                cwd="/",
+                cwd=cwd,
                 env=env,
                 start_new_session=True,
                 close_fds=True,
@@ -549,6 +552,37 @@ class BoundedCommandRunner:
             bytes_out=bytes_out,
             exit_code=exit_code,
         )
+
+    def _resolve_cwd(self, tool: CatalogTool, context: DispatchContext) -> str:
+        """Return the child working directory for ``tool``.
+
+        Plan v1.1 section 3.1: a tool without ``exec.cwd_slot`` keeps the
+        fixed ``/`` of v1. A tool that declares one takes the directory from
+        the named parameter — already validated once by the dispatch pipeline —
+        and the runner *re-walks* it with the path policy here, so a tool
+        runner bug or a mutated context cannot widen what the child sees. A
+        value that is not a directory is refused; ``validate_path`` only
+        requires the intermediate components to be directories.
+        """
+        slot = tool.cwd_slot
+        if slot is None:
+            return "/"
+        value = context.arguments.get(slot)
+        if not isinstance(value, str) or not value:
+            raise ExecutionError(ErrorCode.E_INTERNAL, reason="cwd_slot_missing", detail=slot)
+
+        resolved = context.policy.validate_path(value)
+        try:
+            info = os.lstat(resolved)
+        except OSError as exc:
+            raise ExecutionError(
+                code_for_os_error(exc),
+                reason="cwd_unreadable",
+                detail=slot,
+            ) from exc
+        if not stat.S_ISDIR(info.st_mode):
+            raise ExecutionError(ErrorCode.E_NOT_A_DIRECTORY, reason="cwd_not_directory")
+        return resolved
 
     def _resolve_binary(self, binary: str | None, env: Mapping[str, str]) -> str:
         """Resolve the catalog's bare binary name to an absolute path.

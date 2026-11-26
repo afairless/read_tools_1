@@ -44,6 +44,7 @@ PLAN_CODES = frozenset(
         "L_BINARY_NOT_ALLOWLISTED",
         "L_SLOT_WITHOUT_TERMINATOR",
         "L_SLOT_VALIDATOR_MISMATCH",
+        "L_CWD_SLOT_INVALID",
         "L_FORBIDDEN_PARAM_NAME",
         "L_ROOT_UNSAFE",
         "L_TOOL_COUNT_MISMATCH",
@@ -85,6 +86,12 @@ NEGATIVE_CASES: tuple[tuple[str, int, str, str], ...] = (
         1,
         "L_SLOT_VALIDATOR_MISMATCH",
         "$.tools[0].exec.slots.unit.validator",
+    ),
+    (
+        "invalid_l_cwd_slot_invalid.json",
+        1,
+        "L_CWD_SLOT_INVALID",
+        "$.tools[0].exec.cwd_slot",
     ),
     (
         "invalid_l_forbidden_param_name.json",
@@ -321,6 +328,69 @@ def test_multiple_placeholders_after_one_terminator_are_allowed() -> None:
     document = fixture("valid_argv.json")
     document["tools"][0]["exec"]["argv"] = ["show", "--", "{unit}", "{unit}"]
     assert lint_catalog(document, expected_tool_count=1) == []
+
+
+def cwd_slot_document() -> dict[str, Any]:
+    """Return the argv fixture with a well-formed ``cwd_slot`` declaration."""
+    document = fixture("valid_argv.json")
+    execution = document["tools"][0]["exec"]
+    del execution["cwd"]
+    execution["cwd_slot"] = "unit"
+    execution["slots"]["unit"]["validator"] = "sandboxed-path"
+    document["tools"][0]["parameters"]["properties"]["unit"]["x-validator"] = "sandboxed-path"
+    return document
+
+
+def test_a_well_formed_cwd_slot_is_accepted() -> None:
+    """A slot naming the required sandboxed-path parameter is clean."""
+    assert codes_and_paths(cwd_slot_document(), 1) == []
+
+
+def not_required(document: dict[str, Any]) -> None:
+    """Drop ``unit`` from ``required`` (and the slot rule it would also trip)."""
+    document["tools"][0]["parameters"]["required"] = []
+    del document["tools"][0]["exec"]["slots"]
+
+
+def wrong_validator(document: dict[str, Any]) -> None:
+    """Point the parameter and its slot at a non-path validator."""
+    document["tools"][0]["parameters"]["properties"]["unit"]["x-validator"] = "enum-token"
+    document["tools"][0]["exec"]["slots"]["unit"]["validator"] = "enum-token"
+
+
+def test_cwd_slot_and_cwd_are_mutually_exclusive() -> None:
+    """A tool may not declare a literal cwd and a slot at the same time (F18)."""
+    document = cwd_slot_document()
+    document["tools"][0]["exec"]["cwd"] = "/"
+
+    assert codes_and_paths(document, 1) == [("L_CWD_SLOT_INVALID", "$.tools[0].exec.cwd_slot")]
+
+
+@pytest.mark.parametrize(
+    "mutate",
+    [
+        not_required,
+        wrong_validator,
+        lambda document: document["tools"][0]["exec"].__setitem__("cwd_slot", "missing"),
+    ],
+    ids=["not-required", "wrong-validator", "unknown-parameter"],
+)
+def test_cwd_slot_must_name_a_required_sandboxed_path_parameter(
+    mutate: Any,
+) -> None:
+    """Every way of pointing ``cwd_slot`` at the wrong parameter is reported."""
+    document = cwd_slot_document()
+    mutate(document)
+
+    assert codes_and_paths(document, 1) == [("L_CWD_SLOT_INVALID", "$.tools[0].exec.cwd_slot")]
+
+
+def test_non_string_cwd_slot_does_not_crash_the_linter() -> None:
+    """Structural damage is the schema's job; the linter still reports it."""
+    document = cwd_slot_document()
+    document["tools"][0]["exec"]["cwd_slot"] = 5
+
+    assert codes_and_paths(document, 1) == [("L_CWD_SLOT_INVALID", "$.tools[0].exec.cwd_slot")]
 
 
 @pytest.mark.parametrize(

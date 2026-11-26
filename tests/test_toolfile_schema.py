@@ -3,8 +3,8 @@
 The schema publishes only the constraints that JSON Schema can actually
 enforce. Cross-object rules (limits above defaults, binary allowlist
 membership, argv slot terminators, slot/parameter validator agreement,
-allowed-root safety) belong to ``tools/lint_catalog.py`` (TODO row 4) and are
-deliberately absent here.
+``cwd_slot`` agreement, allowed-root safety) belong to ``tools/lint_catalog.py``
+(TODO row 4) and are deliberately absent here.
 
 Fixtures live in ``tests/fixtures/catalog/``. Every ``invalid_*.json`` file is a
 copy of a valid document with exactly one mutation, so a fixture that starts
@@ -153,6 +153,36 @@ def test_max_document_bytes_is_accepted_in_the_tool_limit_set(name: str) -> None
     validator = make_validator()
     errors = [line for error in validator.iter_errors(document) for line in error_lines(error)]
     assert errors == []
+
+
+def test_argv_exec_accepts_a_string_cwd_slot() -> None:
+    """The v1.1 section 3.1 field is an optional string on argv tools only."""
+    document = load_json(FIXTURE_DIR / "valid_argv.json")
+    document["tools"][0]["exec"]["cwd_slot"] = "unit"
+
+    validator = make_validator()
+    errors = [line for error in validator.iter_errors(document) for line in error_lines(error)]
+    assert errors == []
+
+
+def test_argv_exec_refuses_a_non_string_cwd_slot() -> None:
+    """A non-string slot name is structural damage, not a linter question."""
+    document = load_json(FIXTURE_DIR / "valid_argv.json")
+    document["tools"][0]["exec"]["cwd_slot"] = 5
+
+    validator = make_validator()
+    lines = [line for error in validator.iter_errors(document) for line in error_lines(error)]
+    assert any(line.startswith("$.tools[0].exec.cwd_slot: ") for line in lines), lines
+
+
+def test_native_exec_does_not_accept_cwd_slot() -> None:
+    """``cwd_slot`` belongs to ``argvExec``; a native tool has no child at all."""
+    document = load_json(FIXTURE_DIR / "valid_minimal.json")
+    document["tools"][0]["exec"]["cwd_slot"] = "path"
+
+    validator = make_validator()
+    lines = [line for error in validator.iter_errors(document) for line in error_lines(error)]
+    assert any(line.startswith("$.tools[0].exec: ") for line in lines), lines
 
 
 def test_validator_enum_matches_the_plan() -> None:

@@ -18,7 +18,9 @@ deliberately the *only* door the document comes through:
 5. **Host cross-checks** the data cannot express: every ``x-validator`` and
    slot validator must be implemented by this host, the binary allowlist must
    hold bare names, ``child_env.PATH`` must not contain ``/bin``, ``/sbin`` or
-   ``/lib`` (merged-``/usr`` symlinks, plan section 5.3), and every parameter
+   ``/lib`` (merged-``/usr`` symlinks, plan section 5.3), an argv tool's
+   ``cwd_slot`` must name a required ``sandboxed-path`` parameter and cannot
+   coexist with a literal ``cwd`` (v1.1 plan section 3.1), and every parameter
    ``default`` must satisfy its own constraints (plan section 7.1 step 4).
 
 Every refusal is a :class:`CatalogError` carrying the fixed
@@ -99,6 +101,7 @@ REASON_LINTER = "linter"
 REASON_LINTER_UNAVAILABLE = "linter_unavailable"
 REASON_VERSION = "version"
 REASON_VALIDATOR = "validator"
+REASON_CWD_SLOT = "cwd_slot"
 REASON_POLICY = "policy"
 REASON_ALLOWLIST = "allowlist"
 REASON_DEFAULT = "default"
@@ -187,6 +190,7 @@ class CatalogTool:
     slots: Mapping[str, Mapping[str, str]] = field(default_factory=dict)
     env: Mapping[str, str] = field(default_factory=dict)
     cwd: str | None = None
+    cwd_slot: str | None = None
     stdin: str | None = None
 
     def __post_init__(self) -> None:
@@ -227,6 +231,7 @@ class CatalogTool:
         handler = execution.get("handler")
         binary = execution.get("binary")
         cwd = execution.get("cwd")
+        cwd_slot = execution.get("cwd_slot")
         stdin = execution.get("stdin")
         argv_raw = execution.get("argv")
         argv = argv_raw if isinstance(argv_raw, (list, tuple)) else ()
@@ -246,6 +251,7 @@ class CatalogTool:
             slots=slots,
             env=env,
             cwd=cwd if isinstance(cwd, str) else None,
+            cwd_slot=cwd_slot if isinstance(cwd_slot, str) else None,
             stdin=stdin if isinstance(stdin, str) else None,
         )
 
@@ -350,6 +356,7 @@ class Catalog:
         version = _check_version(expanded.get("schema_version"))
         _check_implemented_validators(expanded, frozenset(implemented_validators))
         _check_allowlist_and_child_env(expanded)
+        _check_cwd_slot(expanded)
         _check_defaults(expanded)
 
         policy_block = _mapping_or_empty(expanded.get("policy"))
@@ -693,6 +700,52 @@ def _check_allowlist_and_child_env(document: Mapping[str, Any]) -> None:
                     ),
                 ),
             )
+
+
+def _check_cwd_slot(document: Mapping[str, Any]) -> None:
+    """Require ``cwd_slot`` to name a required path parameter (v1.1 section 3.1).
+
+    The linter reports the same condition first when it runs; this cross-check
+    is defence in depth, exactly like the binary-allowlist check, so a host
+    with a pinned linter cannot load a tool whose child working directory is
+    taken from a value the path policy never validated. ``cwd`` and
+    ``cwd_slot`` are mutually exclusive: the literal directory would silently
+    win or lose depending on the runner (finding F18).
+    """
+    for index, tool in _tool_mappings(document):
+        execution = tool.get("exec")
+        if not isinstance(execution, Mapping) or execution.get("kind") != "argv":
+            continue
+        raw_slot = execution.get("cwd_slot")
+        if raw_slot is None:
+            continue
+        path = f"$.tools[{index}].exec.cwd_slot"
+
+        if "cwd" in execution:
+            raise _cwd_slot_error(path, "cwd and cwd_slot are mutually exclusive")
+        if not isinstance(raw_slot, str) or not raw_slot:
+            raise _cwd_slot_error(path, "cwd_slot must be a non-empty string")
+
+        parameters = tool.get("parameters")
+        parameter_block = parameters if isinstance(parameters, Mapping) else {}
+        required = _strings(parameter_block.get("required"))
+        properties = _mapping_or_empty(parameter_block.get("properties"))
+        parameter = properties.get(raw_slot)
+        validator = parameter.get("x-validator") if isinstance(parameter, Mapping) else None
+        if raw_slot not in required or validator != "sandboxed-path":
+            raise _cwd_slot_error(
+                path,
+                "cwd_slot must name a required parameter whose x-validator is sandboxed-path",
+            )
+
+
+def _cwd_slot_error(path: str, message: str) -> CatalogError:
+    """Build the refusal for an invalid ``exec.cwd_slot`` declaration."""
+    return CatalogError(
+        REASON_CWD_SLOT,
+        path=path,
+        violations=(CatalogViolation(code="CWD_SLOT", path=path, message=message),),
+    )
 
 
 def _check_defaults(document: Mapping[str, Any]) -> None:

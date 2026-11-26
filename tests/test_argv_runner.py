@@ -43,11 +43,12 @@ from read_tools.executor import (
     HandlerResult,
     build_argv,
 )
-from read_tools.policy import Policy
+from read_tools.policy import PathRefused, Policy, RefusalReason
 from read_tools.registry import HandlerRegistry
 
 HANDLER_ID = "filesystem.probe"
 DEFAULT_LIMITS: dict[str, int] = {"max_output_bytes": 8192, "timeout_seconds": 5}
+FIXTURE_DIR = Path(__file__).resolve().parent / "fixtures" / "catalog"
 
 
 # ---------------------------------------------------------------------------
@@ -66,6 +67,7 @@ def make_tool(
     slots: dict[str, dict[str, str]] | None = None,
     env: dict[str, str] | None = None,
     binary: str | None = None,
+    cwd_slot: str | None = None,
 ) -> CatalogTool:
     """Build one argv tool without going through catalog loading."""
     return CatalogTool(
@@ -79,20 +81,23 @@ def make_tool(
         slots=slots or {},
         env=env or {},
         stdin="devnull",
-        cwd="/",
+        cwd=None if cwd_slot is not None else "/",
+        cwd_slot=cwd_slot,
     )
 
 
 def make_context(
     arguments: dict[str, Any] | None = None,
     limits: dict[str, int] | None = None,
+    *,
+    allowed_roots: tuple[str, ...] = ("/tmp",),
 ) -> DispatchContext:
     """Build a validated-looking dispatch context for the runner."""
     return DispatchContext(
         tool="probe",
         arguments=arguments or {},
         limits=DEFAULT_LIMITS if limits is None else limits,
-        policy=Policy(allowed_roots=("/tmp",)),
+        policy=Policy(allowed_roots=allowed_roots),
     )
 
 
@@ -409,6 +414,155 @@ def test_the_child_environment_is_exactly_the_catalog_template() -> None:
     result = run_probe(child(code), env=env)
 
     assert json.loads(str(result.data["stdout"])) == env
+
+
+# ---------------------------------------------------------------------------
+# cwd_slot (v1.1 plan section 3.1)
+# ---------------------------------------------------------------------------
+
+
+def test_a_tool_without_a_cwd_slot_keeps_the_root_directory() -> None:
+    """v1 behaviour is unchanged: the child still runs in ``/``."""
+    popen = RecordingPopen()
+
+    BoundedCommandRunner(popen=popen).run(make_tool([*child("print('ok')")]), make_context())
+
+    assert popen.calls[0][1]["cwd"] == "/"
+
+
+def test_cwd_slot_resolves_the_child_working_directory(tmp_path: Path) -> None:
+    """The validated parameter value becomes ``Popen(cwd=...)`` and the child's cwd."""
+    popen = RecordingPopen()
+    code = "import os; print(os.getcwd())"
+    tool = make_tool(child(code), cwd_slot="repo_path")
+    context = make_context({"repo_path": str(tmp_path)}, allowed_roots=(str(tmp_path),))
+
+    result = BoundedCommandRunner(popen=popen).run(tool, context)
+
+    expected = str(tmp_path)
+    assert popen.calls[0][1]["cwd"] == expected
+    assert result.data["stdout"].strip() == expected
+
+
+def test_cwd_slot_must_resolve_to_a_directory(tmp_path: Path) -> None:
+    """A regular file is refused with the plan's not-a-directory code."""
+    target = tmp_path / "file.txt"
+    target.write_text("not a directory", encoding="utf-8")
+    popen = RecordingPopen()
+    tool = make_tool(child("print('never runs')"), cwd_slot="repo_path")
+
+    with pytest.raises(ExecutionError) as caught:
+        BoundedCommandRunner(popen=popen).run(
+            tool,
+            make_context({"repo_path": str(target)}, allowed_roots=(str(tmp_path),)),
+        )
+
+    assert caught.value.code is ErrorCode.E_NOT_A_DIRECTORY
+    assert caught.value.reason == "cwd_not_directory"
+    assert popen.calls == []
+
+
+def test_cwd_slot_refuses_a_symlinked_directory(tmp_path: Path) -> None:
+    """The path policy is re-walked in the runner, so a symlink is still refused."""
+    real = tmp_path / "real"
+    real.mkdir()
+    link = tmp_path / "link"
+    link.symlink_to(real, target_is_directory=True)
+    popen = RecordingPopen()
+    tool = make_tool(child("print('never runs')"), cwd_slot="repo_path")
+
+    with pytest.raises(PathRefused) as caught:
+        BoundedCommandRunner(popen=popen).run(
+            tool,
+            make_context({"repo_path": str(link)}, allowed_roots=(str(tmp_path),)),
+        )
+
+    assert caught.value.reason is RefusalReason.SYMLINK_COMPONENT
+    assert popen.calls == []
+
+
+def test_cwd_slot_is_revalidated_against_the_policy(tmp_path: Path) -> None:
+    """A context that bypassed dispatch cannot point the child outside a root."""
+    allowed = tmp_path / "allowed"
+    allowed.mkdir()
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    popen = RecordingPopen()
+    tool = make_tool(child("print('never runs')"), cwd_slot="repo_path")
+
+    with pytest.raises(PathRefused) as caught:
+        BoundedCommandRunner(popen=popen).run(
+            tool,
+            make_context({"repo_path": str(outside)}, allowed_roots=(str(allowed),)),
+        )
+
+    assert caught.value.reason is RefusalReason.OUTSIDE_ALLOWED_ROOTS
+    assert popen.calls == []
+
+
+def test_a_missing_cwd_slot_value_is_a_wiring_error() -> None:
+    """The loader requires the slot to name a required parameter; fail closed."""
+    popen = RecordingPopen()
+    tool = make_tool(child("print('never runs')"), cwd_slot="repo_path")
+
+    with pytest.raises(ExecutionError) as caught:
+        BoundedCommandRunner(popen=popen).run(tool, make_context({}))
+
+    assert caught.value.code is ErrorCode.E_INTERNAL
+    assert caught.value.reason == "cwd_slot_missing"
+    assert caught.value.detail == "repo_path"
+    assert popen.calls == []
+
+
+class RecordingAuditRunner:
+    """An argv runner that returns a canned success without spawning anything."""
+
+    def run(self, tool: CatalogTool, context: DispatchContext) -> HandlerResult:
+        """Record nothing but prove dispatch reached the execute stage."""
+        return HandlerResult(data={"unit": context.arguments["unit"]})
+
+
+def test_cwd_slot_adds_no_audit_field(tmp_path: Path) -> None:
+    """v1.1 A8: the child cwd is audited once, as ``paths["unit"]``."""
+    document = json.loads((FIXTURE_DIR / "valid_argv.json").read_text(encoding="utf-8"))
+    document["policy"]["allowed_roots"] = [str(tmp_path)]
+    execution = document["tools"][0]["exec"]
+    del execution["cwd"]
+    execution["cwd_slot"] = "unit"
+    execution["slots"]["unit"]["validator"] = "sandboxed-path"
+    document["tools"][0]["parameters"]["properties"]["unit"]["x-validator"] = "sandboxed-path"
+    catalog = Catalog.from_document(document, expected_tool_count=1)
+    executor = Executor(
+        catalog,
+        command_runner=RecordingAuditRunner(),
+        geteuid=lambda: 1000,
+    )
+
+    envelope = executor.dispatch("service_status", {"unit": str(tmp_path)})
+
+    assert envelope.ok is True
+    record = executor.get_audit()[-1]
+    assert record.paths == {"unit": str(tmp_path)}
+    assert "cwd" not in record.to_dict()
+    assert set(record.to_dict()) == {
+        "call_id",
+        "timestamp",
+        "tool",
+        "outcome",
+        "stage",
+        "error_code",
+        "validator",
+        "reason",
+        "detail",
+        "effective_limits",
+        "duration_ms",
+        "exit_code",
+        "bytes_out",
+        "skipped",
+        "errors",
+        "argument_names",
+        "paths",
+    }
 
 
 # ---------------------------------------------------------------------------

@@ -27,6 +27,7 @@ from read_tools.catalog import (
     CWD_PLACEHOLDER,
     EXPECTED_TOOL_COUNT,
     REASON_ALLOWLIST,
+    REASON_CWD_SLOT,
     REASON_DEFAULT,
     REASON_DUPLICATE,
     REASON_LINTER,
@@ -44,6 +45,7 @@ from read_tools.catalog import (
     CatalogTool,
     CatalogViolation,
     _check_allowlist_and_child_env,
+    _check_cwd_slot,
     _check_unique_names,
     _default_problem,
     _json_equal,
@@ -551,6 +553,128 @@ def test_unique_name_check_runs_independently_of_the_linter() -> None:
         _check_unique_names([tool, tool])
 
     assert excinfo.value.reason == REASON_DUPLICATE
+
+
+# ---------------------------------------------------------------------------
+# exec.cwd_slot (v1.1 plan §3.1)
+# ---------------------------------------------------------------------------
+
+
+def cwd_slot_document() -> dict[str, Any]:
+    """Return the argv fixture with a well-formed ``cwd_slot`` declaration."""
+    document = fixture("valid_argv.json")
+    execution = document["tools"][0]["exec"]
+    del execution["cwd"]
+    execution["cwd_slot"] = "unit"
+    execution["slots"]["unit"]["validator"] = "sandboxed-path"
+    document["tools"][0]["parameters"]["properties"]["unit"]["x-validator"] = "sandboxed-path"
+    return document
+
+
+def test_cwd_slot_loads_and_names_the_parameter(tmp_path: Path) -> None:
+    """A well-formed slot survives the load and keeps its source parameter name."""
+    document = cwd_slot_document()
+    document["policy"]["allowed_roots"] = [str(tmp_path)]
+
+    catalog = Catalog.from_document(document, expected_tool_count=1)
+
+    tool = catalog.tools[0]
+    assert tool.cwd_slot == "unit"
+    assert tool.cwd is None
+    assert tool.exec_kind == "argv"
+
+
+def not_required(document: dict[str, Any]) -> None:
+    """Drop ``unit`` from ``required`` (and the slot rule it would also trip)."""
+    document["tools"][0]["parameters"]["required"] = []
+    del document["tools"][0]["exec"]["slots"]
+
+
+def wrong_validator(document: dict[str, Any]) -> None:
+    """Point the parameter and its slot at a non-path validator."""
+    document["tools"][0]["parameters"]["properties"]["unit"]["x-validator"] = "enum-token"
+    document["tools"][0]["exec"]["slots"]["unit"]["validator"] = "enum-token"
+
+
+@pytest.mark.parametrize(
+    "mutate",
+    [
+        not_required,
+        wrong_validator,
+        lambda document: document["tools"][0]["exec"].__setitem__("cwd_slot", "missing"),
+    ],
+    ids=["not-required", "wrong-validator", "unknown-parameter"],
+)
+def test_invalid_cwd_slot_is_refused_at_load(mutate: Any) -> None:
+    """The linter refuses a slot that does not name a required path parameter."""
+    document = cwd_slot_document()
+    mutate(document)
+
+    with pytest.raises(CatalogError) as excinfo:
+        Catalog.from_document(document, expected_tool_count=1)
+
+    assert excinfo.value.reason == REASON_LINTER
+    assert [violation.code for violation in excinfo.value.violations] == ["L_CWD_SLOT_INVALID"]
+
+
+def test_cwd_and_cwd_slot_are_refused_at_load() -> None:
+    """Declaring both a literal cwd and a slot is refused before dispatch (F18)."""
+    document = cwd_slot_document()
+    document["tools"][0]["exec"]["cwd"] = "/"
+
+    with pytest.raises(CatalogError) as excinfo:
+        Catalog.from_document(document, expected_tool_count=1)
+
+    assert excinfo.value.reason == REASON_LINTER
+    assert [violation.code for violation in excinfo.value.violations] == ["L_CWD_SLOT_INVALID"]
+
+
+def test_cwd_slot_cross_check_runs_independently_of_the_linter() -> None:
+    """Defence in depth: the loader refuses an invalid slot without the linter."""
+    document = cwd_slot_document()
+    document["tools"][0]["parameters"]["properties"]["unit"]["x-validator"] = "enum-token"
+
+    with pytest.raises(CatalogError) as excinfo:
+        _check_cwd_slot(document)
+
+    assert excinfo.value.reason == REASON_CWD_SLOT
+    assert excinfo.value.path == "$.tools[0].exec.cwd_slot"
+    assert [violation.code for violation in excinfo.value.violations] == ["CWD_SLOT"]
+
+
+@pytest.mark.parametrize(
+    "mutate",
+    [
+        lambda document: document["tools"][0]["parameters"].__setitem__("required", []),
+        lambda document: document["tools"][0]["parameters"]["properties"]["unit"].__setitem__(
+            "x-validator", "enum-token"
+        ),
+        lambda document: document["tools"][0]["exec"].__setitem__("cwd_slot", "missing"),
+        lambda document: document["tools"][0]["exec"].__setitem__("cwd_slot", 5),
+    ],
+    ids=["not-required", "wrong-validator", "unknown-parameter", "not-a-string"],
+)
+def test_cwd_slot_cross_check_refuses_every_bad_declaration(mutate: Any) -> None:
+    """Each way ``cwd_slot`` can fail its contract is a ``cwd_slot`` refusal."""
+    document = cwd_slot_document()
+    mutate(document)
+
+    with pytest.raises(CatalogError) as excinfo:
+        _check_cwd_slot(document)
+
+    assert excinfo.value.reason == REASON_CWD_SLOT
+    assert excinfo.value.path == "$.tools[0].exec.cwd_slot"
+
+
+def test_cwd_slot_cross_check_refuses_a_literal_cwd_too() -> None:
+    """The mutual-exclusion rule is enforced here as well as in the linter."""
+    document = cwd_slot_document()
+    document["tools"][0]["exec"]["cwd"] = "/"
+
+    with pytest.raises(CatalogError) as excinfo:
+        _check_cwd_slot(document)
+
+    assert excinfo.value.reason == REASON_CWD_SLOT
 
 
 # ---------------------------------------------------------------------------

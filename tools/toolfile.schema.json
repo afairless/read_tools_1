@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://example.invalid/read-tools/toolfile.schema.json",
   "title": "read_tools toolfile",
-  "description": "Structural constraints for a read_tools catalog document. Only the constraints published in plan section 5.6 are expressible here: closed key sets at every level, exec kind, read_only, forbidden parameter names, the declared x-validator names, and the kind-restricted limits key set. Cross-object rules (limits above defaults, binary allowlist membership, argv slot terminators, slot/parameter validator agreement, allowed-root safety) are enforced by tools/lint_catalog.py, not by this schema.",
+  "description": "Structural constraints for a read_tools catalog document. Only the constraints published in plan section 5.6 are expressible here: closed key sets at every level, exec kind, read_only, forbidden parameter names, the declared x-validator names, and the kind-restricted limits key set. Cross-object rules (limits above defaults, binary allowlist membership, argv slot terminators, slot/parameter validator agreement, cwd_slot agreement, allowed-root safety) are enforced by tools/lint_catalog.py, not by this schema.",
   "type": "object",
   "additionalProperties": false,
   "required": ["schema_version", "catalog", "policy", "limits_defaults", "tools"],
@@ -282,6 +282,11 @@
           "additionalProperties": { "type": "string" }
         },
         "cwd": { "type": "string", "minLength": 1 },
+        "cwd_slot": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Name of a required sandboxed-path parameter whose validated value becomes the child's working directory. Mutually exclusive with cwd; the loader and linter refuse a tool declaring both (v1.1 plan section 3.1)."
+        },
         "stdin": { "enum": ["devnull"] }
       }
     },
