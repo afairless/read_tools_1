@@ -60,9 +60,21 @@ basename only; ``path_pattern`` is applied to the ``/``-joined path relative to
 ``sub/name``). A ``name_pattern`` containing ``/`` can never match a basename
 and therefore matches nothing; ``path_pattern`` is the parameter for paths.
 
+``command_available`` answers "is this program on the catalog's child PATH?"
+without ever executing it (plan R11). It splits ``policy.child_env["PATH"]``
+in order, skips empty and relative entries (an empty ``PATH`` component means
+the working directory), and returns the first candidate whose **full**
+component chain is symlink-free and which is a regular executable file. The
+chain check is what keeps a merged-``/usr`` host from answering
+``/bin/bash``: ``/bin`` is a symlink, so every path through it is refused even
+if a host puts it in ``PATH``. The host process environment is never consulted,
+so the caller cannot widen the search. For ELF files the header is parsed in
+process (``EI_CLASS``, ``e_machine``, and the ``PT_INTERP`` string); no
+``exec``/``spawn``/``subprocess`` call exists in this module.
+
 Residual risk (plan section 7.4): the deadline bounds the loop, not a single
-syscall. A ``scandir`` or ``lstat`` on a hung filesystem can block past
-``deadline_seconds``.
+syscall. A ``scandir``/``lstat`` or one ``pread`` on a hung filesystem can
+block past ``deadline_seconds``.
 """
 
 from __future__ import annotations
@@ -72,6 +84,7 @@ import json
 import os
 import re
 import stat
+import struct
 from collections import deque
 from collections.abc import Iterator, Mapping
 from dataclasses import dataclass
@@ -83,6 +96,7 @@ from read_tools.policy import InvalidPattern, Policy, match, validate_pattern
 from read_tools.registry import Handler
 
 __all__ = [
+    "COMMAND_AVAILABLE_HANDLER_ID",
     "DEFAULT_CONTEXT_LINES",
     "DEFAULT_FILES_PATTERN",
     "DEFAULT_MAX_DEPTH",
@@ -95,12 +109,14 @@ __all__ = [
     "FIND_KINDS",
     "FIND_PATHS_HANDLER_ID",
     "HANDLERS",
+    "MAX_COMMAND_NAME_LENGTH",
     "MAX_CONTEXT_LINES",
     "MAX_QUERY_PATTERN_LENGTH",
     "SEARCH_CHUNK_BYTES",
     "SEARCH_TEXT_HANDLER_ID",
     "WalkEntry",
     "WalkStats",
+    "command_available",
     "find_paths",
     "search_text",
     "walk_tree",
@@ -111,6 +127,29 @@ FIND_PATHS_HANDLER_ID: Final = "filesystem.find_paths"
 
 #: Logical handler id of the catalog's ``search_text`` tool.
 SEARCH_TEXT_HANDLER_ID: Final = "filesystem.search_text"
+
+#: Logical handler id of the catalog's ``command_available`` tool.
+COMMAND_AVAILABLE_HANDLER_ID: Final = "system.command_available"
+
+#: Plan section 6: ``name`` is ``^[A-Za-z0-9._+-]{1,64}$`` with no ``/`` and
+#: no leading ``-``. The regex is compiled once; the leading-dash rule is
+#: checked separately because ``-`` is a legal non-leading character.
+MAX_COMMAND_NAME_LENGTH: Final = 64
+_COMMAND_NAME_RE: Final = re.compile(rf"[A-Za-z0-9._+-]{{1,{MAX_COMMAND_NAME_LENGTH}}}\Z")
+
+#: ELF header constants for the in-process metadata read (plan section 6).
+#: Nothing is executed: only ``pread`` is used, and every read is bounded.
+_ELF_MAGIC: Final = b"\x7fELF"
+_ELF_HEADER_BYTES: Final = 65536
+_ELF_INTERP_BYTES: Final = 4096
+_ELF_MAX_PROGRAM_HEADERS: Final = 1024
+_ELF_PT_INTERP: Final = 3
+_ELF_CLASS_NAMES: Final[Mapping[int, str]] = {
+    0: "ELFCLASSNONE",
+    1: "ELFCLASS32",
+    2: "ELFCLASS64",
+}
+_ELF_DATA_ENDIAN: Final[Mapping[int, str]] = {1: "<", 2: ">"}
 
 #: Plan section 6: the closed ``kind`` enum and its default.
 FIND_KINDS: Final[tuple[str, ...]] = ("file", "dir", "symlink", "any")
@@ -552,6 +591,214 @@ def search_text(context: DispatchContext) -> HandlerResult:
     )
 
 
+# ---------------------------------------------------------------------------
+# command_available (row 17)
+# ---------------------------------------------------------------------------
+
+
+def command_available(context: DispatchContext) -> HandlerResult:
+    """Return the first symlink-free executable named ``name`` on the child PATH.
+
+    ``name`` is validated again here against the plan's closed shape
+    (``^[A-Za-z0-9._+-]{1,64}$``, no ``/``, no leading ``-``), so a wiring bug
+    cannot smuggle a path or a flag into a filesystem lookup.
+
+    The search order is exactly ``context.policy.child_env["PATH"]``. The
+    host's ``os.environ`` is never read; an absent ``PATH`` key is a catalog
+    wiring error (``E_INTERNAL``), while an empty value simply finds nothing.
+    Empty and relative PATH components are skipped: an empty component means
+    "the current working directory" to a shell, which is not a trusted place
+    to resolve a program.
+
+    A candidate is a hit only when it is a regular file with at least one
+    execute bit **and** every component of its path from ``/`` is a non-symlink
+    and every intermediate component is a directory. The whole-path check is
+    what prevents ``/bin/bash`` on a merged-``/usr`` host: ``/bin`` is a
+    symlink, so a candidate reached through it is refused and the search moves
+    on to the next PATH entry.
+
+    The result is ``{name, available, path, mode, size, elf}``. ``path``,
+    ``mode``, ``size`` and ``elf`` are ``None`` when nothing matched. ``elf`` is
+    ``{"class", "machine", "interpreter"}`` for an ELF file (the header is
+    parsed in process) and ``None`` otherwise. Denied candidates are counted in
+    ``meta.skipped``; the binary is never executed (plan R11).
+    """
+    name = _command_name_argument(context.arguments)
+    search_path = context.policy.child_env.get("PATH")
+    if search_path is None:
+        # No PATH in the sandbox configuration: refuse to fall back to the
+        # host's environment, which the caller does not control.
+        raise ExecutionError(ErrorCode.E_INTERNAL, reason="child_path_unavailable")
+
+    if context.deadline is not None:
+        context.deadline.check()
+
+    skipped = 0
+    for directory in _path_directories(search_path):
+        if context.deadline is not None:
+            context.deadline.check()
+        candidate = os.path.join(directory, name)
+        if context.policy.denies(candidate):
+            skipped += 1
+            continue
+        info = _symlink_free_regular_file(candidate)
+        if info is None or not stat.S_IMODE(info.st_mode) & 0o111:
+            continue
+        data: dict[str, object] = {
+            "name": name,
+            "available": True,
+            "path": candidate,
+            "mode": info.st_mode,
+            "size": info.st_size,
+            "elf": _elf_metadata(candidate),
+        }
+        return HandlerResult(data=data, skipped=skipped, bytes_out=_encoded_size(data))
+
+    missing: dict[str, object] = {
+        "name": name,
+        "available": False,
+        "path": None,
+        "mode": None,
+        "size": None,
+        "elf": None,
+    }
+    return HandlerResult(data=missing, skipped=skipped, bytes_out=_encoded_size(missing))
+
+
+def _command_name_argument(arguments: Mapping[str, object]) -> str:
+    """Return a command name in the plan's closed shape, or fail with E_INVALID."""
+    value = arguments.get("name")
+    if not isinstance(value, str) or not value:
+        raise ExecutionError(
+            ErrorCode.E_INVALID_ARGUMENT, reason="argument_not_a_string", detail="name"
+        )
+    if not _COMMAND_NAME_RE.fullmatch(value) or value.startswith("-") or "/" in value:
+        raise ExecutionError(
+            ErrorCode.E_INVALID_ARGUMENT, reason="invalid_command_name", detail="name"
+        )
+    return value
+
+
+def _path_directories(path_value: str) -> Iterator[str]:
+    """Yield the absolute PATH entries in order, normalized and deduplicated.
+
+    Empty entries are dropped because POSIX assigns them the meaning "current
+    directory"; relative entries are dropped because a program lookup must not
+    depend on the working directory. Duplicates are visited once, preserving
+    the first occurrence, so the reported path is the earliest hit.
+    """
+    seen: set[str] = set()
+    for entry in path_value.split(os.pathsep):
+        if not entry:
+            continue
+        normalized = os.path.normpath(entry)
+        if not os.path.isabs(normalized) or normalized in seen:
+            continue
+        seen.add(normalized)
+        yield normalized
+
+
+def _symlink_free_regular_file(path: str) -> os.stat_result | None:
+    """Return ``lstat`` info for ``path`` if its whole chain is symlink-free.
+
+    Every component from ``/`` is ``lstat``-ed; a symlink anywhere refuses the
+    candidate and every intermediate component must be a directory. The final
+    result must describe a regular file (a FIFO, socket or device is not a
+    command). ``realpath`` is never called.
+    """
+    parts = tuple(part for part in path.split("/") if part)
+    current = os.sep
+    info: os.stat_result | None = None
+    for index, part in enumerate(parts):
+        current = os.path.join(current, part)
+        try:
+            info = os.lstat(current)
+        except OSError:
+            return None
+        if stat.S_ISLNK(info.st_mode):
+            return None
+        if index < len(parts) - 1 and not stat.S_ISDIR(info.st_mode):
+            return None
+    if info is None or not stat.S_ISREG(info.st_mode):
+        return None
+    return info
+
+
+def _elf_metadata(path: str) -> dict[str, object] | None:
+    """Return ``{"class", "machine", "interpreter"}`` for an ELF file.
+
+    The file is opened read-only and never executed. The header read is capped
+    at :data:`_ELF_HEADER_BYTES`, the program-header count at
+    :data:`_ELF_MAX_PROGRAM_HEADERS`, and the ``PT_INTERP`` string at
+    :data:`_ELF_INTERP_BYTES`. A truncated or malformed header yields ``None``
+    for a non-ELF, or the fields that could be parsed for a damaged ELF; it is
+    never an error, because availability does not depend on the header.
+    """
+    flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK
+    try:
+        fd = os.open(path, flags)
+    except OSError:
+        return None
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode):
+            return None
+        header = os.pread(fd, _ELF_HEADER_BYTES, 0)
+        return _parse_elf_header(fd, header)
+    finally:
+        os.close(fd)
+
+
+def _parse_elf_header(fd: int, header: bytes) -> dict[str, object] | None:
+    """Parse the ELF identity, machine and ``PT_INTERP`` string from ``header``."""
+    if len(header) < 20 or header[:4] != _ELF_MAGIC:
+        return None
+    elf_class = header[4]
+    endian = _ELF_DATA_ENDIAN.get(header[5])
+    metadata: dict[str, object] = {
+        "class": _ELF_CLASS_NAMES.get(elf_class, "ELFCLASSNONE"),
+        "machine": None,
+        "interpreter": None,
+    }
+    if endian is None:
+        return metadata
+    try:
+        metadata["machine"] = struct.unpack_from(f"{endian}H", header, 18)[0]
+        interpreter = _elf_interpreter(fd, header, endian, elf_class)
+    except (OSError, struct.error):
+        return metadata
+    metadata["interpreter"] = interpreter
+    return metadata
+
+
+def _elf_interpreter(fd: int, header: bytes, endian: str, elf_class: int) -> str | None:
+    """Return the ``PT_INTERP`` string, or ``None`` when there is none."""
+    if elf_class == 2:
+        phoff = struct.unpack_from(f"{endian}Q", header, 32)[0]
+        phentsize, phnum = struct.unpack_from(f"{endian}HH", header, 54)
+        offset_at, filesz_at, word = 8, 32, "Q"
+    elif elf_class == 1:
+        phoff = struct.unpack_from(f"{endian}I", header, 28)[0]
+        phentsize, phnum = struct.unpack_from(f"{endian}HH", header, 42)
+        offset_at, filesz_at, word = 4, 16, "I"
+    else:
+        return None
+
+    for index in range(min(phnum, _ELF_MAX_PROGRAM_HEADERS)):
+        base = phoff + index * phentsize
+        if base + phentsize > len(header):
+            return None
+        if struct.unpack_from(f"{endian}I", header, base)[0] != _ELF_PT_INTERP:
+            continue
+        p_offset = struct.unpack_from(f"{endian}{word}", header, base + offset_at)[0]
+        p_filesz = struct.unpack_from(f"{endian}{word}", header, base + filesz_at)[0]
+        if p_filesz <= 0 or p_filesz > _ELF_INTERP_BYTES:
+            return None
+        raw = os.pread(fd, p_filesz, p_offset).split(b"\x00", 1)[0]
+        return raw.decode("utf-8", errors="replace") or None
+    return None
+
+
 def _read_text(
     path: str,
     *,
@@ -806,9 +1053,10 @@ def _positive_limit(limits: Mapping[str, int], key: str, fallback: int) -> int:
     return fallback
 
 
-#: Handlers this module contributes, keyed by logical catalog id. Row 17
-#: extends the mapping; a host registers it with a ``HandlerRegistry``.
+#: Handlers this module contributes, keyed by logical catalog id. A host
+#: registers the mapping with a ``HandlerRegistry``.
 HANDLERS: Final[Mapping[str, Handler]] = {
     FIND_PATHS_HANDLER_ID: find_paths,
     SEARCH_TEXT_HANDLER_ID: search_text,
+    COMMAND_AVAILABLE_HANDLER_ID: command_available,
 }

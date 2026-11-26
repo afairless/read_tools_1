@@ -33,6 +33,7 @@ from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
 from enum import StrEnum
 from string import ascii_letters, digits
+from types import MappingProxyType
 
 __all__ = [
     "MAX_PATH_LENGTH",
@@ -435,11 +436,20 @@ class Policy:
     catalog pattern cannot silently become a never-matching rule. ``cwd`` is
     the resolved ``{cwd}`` placeholder: relative requests join it, and it is
     normally one of the allowed roots.
+
+    ``child_env`` is the catalog's explicit child environment (plan section
+    5.3). It lives here rather than on the executor because it is part of the
+    policy a handler must obey: ``command_available`` searches
+    ``child_env["PATH"]`` and nothing else, so the host's own ``PATH`` can
+    never widen what a call sees. The loader already rejects ``/bin``,
+    ``/sbin`` and ``/lib`` in that value; the mapping is frozen here so a
+    handler cannot mutate the policy it was given.
     """
 
     allowed_roots: tuple[str, ...]
     denied_paths: tuple[str, ...] = ()
     cwd: str = field(default_factory=os.getcwd)
+    child_env: Mapping[str, str] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
         """Normalize roots/cwd and reject unsafe or invalid policy data."""
@@ -452,6 +462,7 @@ class Policy:
         object.__setattr__(self, "allowed_roots", roots)
         object.__setattr__(self, "denied_paths", patterns)
         object.__setattr__(self, "cwd", _normalize_cwd(self.cwd))
+        object.__setattr__(self, "child_env", _normalize_child_env(self.child_env))
 
     def denies(self, path: str) -> bool:
         """Return whether this policy's deny list refuses ``path``."""
@@ -527,6 +538,24 @@ def _normalize_root(root: str) -> str:
     if normalized == os.sep:
         raise ValueError("allowed root must not be the filesystem root")
     return normalized
+
+
+def _normalize_child_env(child_env: Mapping[str, str]) -> Mapping[str, str]:
+    """Return a read-only copy of the catalog's explicit child environment.
+
+    Only string keys and values are accepted; a non-mapping is a catalog bug,
+    not something a handler may discover halfway through a search. An empty
+    mapping is valid and means "no child environment configured". A read-only
+    proxy keeps a handler from mutating the policy it was given.
+    """
+    if not isinstance(child_env, Mapping):
+        raise ValueError("child_env must be a mapping")
+    frozen: dict[str, str] = {}
+    for key, value in child_env.items():
+        if not isinstance(key, str) or not isinstance(value, str):
+            raise ValueError("child_env keys and values must be strings")
+        frozen[key] = value
+    return MappingProxyType(frozen)
 
 
 def _normalize_cwd(cwd: str) -> str:

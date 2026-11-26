@@ -352,11 +352,15 @@ class Catalog:
         _check_defaults(expanded)
 
         policy_block = _mapping_or_empty(expanded.get("policy"))
+        child_env = _string_mapping(policy_block.get("child_env"))
         try:
             policy = Policy(
                 allowed_roots=tuple(_strings(policy_block.get("allowed_roots"))),
                 denied_paths=tuple(_strings(policy_block.get("denied_paths"))),
                 cwd=resolved_cwd,
+                # ``command_available`` searches this PATH, never the host's:
+                # the policy a handler receives must carry it (plan section 6).
+                child_env=child_env,
             )
         except ValueError as exc:
             raise CatalogError(
@@ -380,7 +384,7 @@ class Catalog:
             limits_defaults=_integer_mapping(expanded.get("limits_defaults")),
             tools=tools,
             denied_env_patterns=tuple(_strings(policy_block.get("denied_env_patterns"))),
-            child_env=_string_mapping(policy_block.get("child_env")),
+            child_env=child_env,
             binary_allowlist=tuple(_strings(policy_block.get("binary_allowlist"))),
             deny_when_running_as_root=policy_block.get("deny_when_running_as_root") is not False,
             require_regular_file_for_read=(
