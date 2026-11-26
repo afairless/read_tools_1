@@ -1,0 +1,93 @@
+{
+  "schema_version": "1.0.0",
+  "catalog": {
+    "name": "read_tools",
+    "description": "Read-only inspection tools for a local Linux system.",
+    "handler_registry": "read_tools",
+    "platforms": [
+      "linux"
+    ]
+  },
+  "policy": {
+    "allowed_roots": [
+      "~",
+      "/etc",
+      "/usr/share"
+    ],
+    "denied_paths": [
+      "**/.ssh/**",
+      "/etc/shadow*",
+      "/dev/**"
+    ],
+    "denied_env_patterns": [
+      "*KEY*",
+      "*TOKEN*"
+    ],
+    "symlink_policy": "deny-any-component",
+    "require_regular_file_for_read": true,
+    "deny_when_running_as_root": true,
+    "child_env": {
+      "PATH": "/usr/bin:/usr/sbin",
+      "LC_ALL": "C"
+    },
+    "binary_allowlist": [
+      "systemctl"
+    ]
+  },
+  "limits_defaults": {
+    "max_output_bytes": 262144,
+    "timeout_seconds": 15
+  },
+  "tools": [
+    {
+      "name": "service_status",
+      "category": "system_state",
+      "read_only": true,
+      "description": "Reports LoadState/ActiveState/SubState for a systemd unit. Never changes state.",
+      "exec": {
+        "kind": "argv",
+        "binary": "systemctl",
+        "argv": [
+          "show",
+          "--no-pager",
+          "--no-legend",
+          "--property=LoadState,ActiveState,SubState",
+          "--",
+          "{unit}"
+        ],
+        "slots": {
+          "unit": {
+            "from": "unit",
+            "validator": "enum-token"
+          }
+        },
+        "env": {
+          "PATH": "/usr/bin:/usr/sbin",
+          "LC_ALL": "C",
+          "SYSTEMD_PAGER": "cat"
+        },
+        "cwd": "/",
+        "stdin": "devnull"
+      },
+      "parameters": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "unit"
+        ],
+        "properties": {
+          "unit": {
+            "type": "string",
+            "maxLength": 128,
+            "x-validator": "systemd-unit-name",
+            "description": "Unit name, e.g. ssh.service. Must not start with '-'."
+          }
+        }
+      },
+      "limits": {
+        "max_output_bytes": 8192,
+        "timeout_seconds": 3
+      }
+    }
+  ]
+}
