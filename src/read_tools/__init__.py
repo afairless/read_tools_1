@@ -10,8 +10,9 @@ shape it:
   before any syscall, so the JSON Schema constrains the model while the
   executor constrains reality (plan P5).
 
-The response envelope and the sandboxed path policy are implemented so far;
-the public API is re-exported here so host programs import from one place:
+The response envelope, sandboxed path policy, and §7.2 parameter validators are
+implemented so far; the public API is re-exported here so host programs import
+from one place:
 
     >>> from read_tools import Envelope, ErrorCode
     >>> Envelope.failure("read_file", ErrorCode.E_PATH_REFUSED).to_dict()["error"]["code"]
@@ -45,12 +46,33 @@ from read_tools.policy import (
     match,
     validate_pattern,
 )
+from read_tools.validate import (
+    MAX_ENV_NAME_LENGTH,
+    MAX_QUERY_LENGTH,
+    MAX_SYSTEMD_UNIT_LENGTH,
+    VALIDATOR_NAMES,
+    ValidationError,
+    ValidatorName,
+    is_implemented_validator,
+    validate_bounded_int,
+    validate_enum_token,
+    validate_env_name,
+    validate_glob_pattern,
+    validate_parameter,
+    validate_query_string,
+    validate_sandboxed_path,
+    validate_systemd_unit_name,
+)
 
 __all__ = [
     "ERRNO_TO_CODE",
     "ERROR_MESSAGES",
+    "MAX_ENV_NAME_LENGTH",
     "MAX_PATH_LENGTH",
     "MAX_PATTERN_LENGTH",
+    "MAX_QUERY_LENGTH",
+    "MAX_SYSTEMD_UNIT_LENGTH",
+    "VALIDATOR_NAMES",
     "DenyMatch",
     "Envelope",
     "ErrorCode",
@@ -60,12 +82,23 @@ __all__ = [
     "PathRefused",
     "Policy",
     "RefusalReason",
+    "ValidationError",
+    "ValidatorName",
     "code_for_errno",
     "code_for_os_error",
     "denies",
     "error_from_os_error",
     "first_deny",
+    "is_implemented_validator",
     "is_valid_pattern",
     "match",
+    "validate_bounded_int",
+    "validate_enum_token",
+    "validate_env_name",
+    "validate_glob_pattern",
+    "validate_parameter",
     "validate_pattern",
+    "validate_query_string",
+    "validate_sandboxed_path",
+    "validate_systemd_unit_name",
 ]

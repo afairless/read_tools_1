@@ -1,0 +1,60 @@
+{
+  "description": "Plan §10.1 MUST_BE_INERT corpus. Each value is accepted unchanged by every class in accept_in and rejected by every class in reject_in; together the two lists partition the five string validator classes. Wildcard characters, spaces, percent escapes, shell-looking text, and non-ASCII names must stay literal: no shell expansion, no fnmatch call, and no unicode normalization. The last payload is the plan's deliberate crossover case: inert for query text, refused for every path/argv token class because it starts with '-'. The fixture tree at tests/fixtures/injection/root/ contains literal files with these names so sandboxed-path exercises a real lstat walk.",
+  "validator_classes": [
+    "sandboxed-path",
+    "glob-pattern",
+    "systemd-unit-name",
+    "env-name",
+    "query-string"
+  ],
+  "payloads": [
+    {
+      "value": "*",
+      "reject_in": ["systemd-unit-name", "env-name"],
+      "accept_in": ["sandboxed-path", "glob-pattern", "query-string"],
+      "note": "A literal filename here; a legitimate one-segment glob pattern; inert query text."
+    },
+    {
+      "value": "**",
+      "reject_in": ["systemd-unit-name", "env-name"],
+      "accept_in": ["sandboxed-path", "glob-pattern", "query-string"],
+      "note": "Double-star is a whole-segment token in the pattern grammar."
+    },
+    {
+      "value": "?[a-z]*",
+      "reject_in": ["systemd-unit-name", "env-name"],
+      "accept_in": ["sandboxed-path", "glob-pattern", "query-string"],
+      "note": "The plan's wildcard-example payload."
+    },
+    {
+      "value": "%00",
+      "reject_in": ["glob-pattern", "systemd-unit-name", "env-name"],
+      "accept_in": ["sandboxed-path", "query-string"],
+      "note": "Percent is not URL-decoded. It is outside the glob charset."
+    },
+    {
+      "value": "$(printf '\\x2d\\x2d')",
+      "reject_in": ["glob-pattern", "systemd-unit-name", "env-name"],
+      "accept_in": ["sandboxed-path", "query-string"],
+      "note": "Looks like command substitution; it is a literal filename and literal query text."
+    },
+    {
+      "value": "name with spaces.txt",
+      "reject_in": ["glob-pattern", "systemd-unit-name", "env-name"],
+      "accept_in": ["sandboxed-path", "query-string"],
+      "note": "Spaces are legal in path components and query text, not in glob/systemd/env tokens."
+    },
+    {
+      "value": "naïve.json",
+      "reject_in": ["glob-pattern", "systemd-unit-name", "env-name"],
+      "accept_in": ["sandboxed-path", "query-string"],
+      "note": "Non-ASCII path component; no unicode normalization is applied."
+    },
+    {
+      "value": "-not-a-flag-but-rejected-anyway.txt",
+      "reject_in": ["sandboxed-path", "glob-pattern", "systemd-unit-name", "env-name"],
+      "accept_in": ["query-string"],
+      "note": "The plan's crossover case: inert for query text, refused for path and argv token classes."
+    }
+  ]
+}
