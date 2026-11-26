@@ -1,0 +1,23 @@
+{
+  "notes": [
+    "Recorded assistant turn for the original docs/research/tool.py prompt.",
+    "The arguments keep the catalog's '{cwd}' placeholder so the recording is",
+    "machine-independent; a real trace would carry the absolute path the model",
+    "was told to use. Replay expands it exactly like the loader does."
+  ],
+  "prompt": "How much free disk space do I have left?",
+  "tool_call": {
+    "role": "assistant",
+    "content": null,
+    "tool_calls": [
+      {
+        "id": "call_disk_usage_1",
+        "type": "function",
+        "function": {
+          "name": "disk_usage",
+          "arguments": "{\"path\": \"{cwd}\"}"
+        }
+      }
+    ]
+  }
+}
