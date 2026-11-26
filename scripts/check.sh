@@ -39,10 +39,12 @@ uv run --frozen pyright
 
 if [ -d src/read_tools ]; then
   notice "pytest with coverage gate (--cov-fail-under=95)"
-  uv run --frozen pytest --cov=read_tools --cov-fail-under=95
+  # The bwrap-marked read-only proof needs a child-process jail; it runs as a
+  # separate stage below so the main suite does not depend on namespaces.
+  uv run --frozen pytest --cov=read_tools --cov-fail-under=95 -m "not bwrap"
 else
   notice "src/read_tools absent; running pytest without the coverage gate"
-  uv run --frozen pytest
+  uv run --frozen pytest -m "not bwrap"
 fi
 
 if [ -f tools/lint_catalog.py ] && [ -f tools/tools.json ]; then
@@ -50,6 +52,14 @@ if [ -f tools/lint_catalog.py ] && [ -f tools/tools.json ]; then
   uv run --frozen python tools/lint_catalog.py tools/tools.json
 else
   notice "catalog linter skipped: tools/lint_catalog.py or tools/tools.json not present yet"
+fi
+
+if command -v bwrap >/dev/null 2>&1; then
+  notice "bwrap read-only proof (child-process writes, plan section 10.3)"
+  uv run --frozen pytest -m bwrap tests/test_no_write.py
+else
+  notice "SKIP bwrap read-only proof: 'bwrap' is not installed."
+  notice "      Writes by systemctl/dpkg-query/rpm/pacman remain UNPROVEN (finding M14)."
 fi
 
 if [ "$NETWORK" -eq 1 ]; then

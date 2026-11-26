@@ -30,6 +30,7 @@ pythonpath = ["src", "."]
 addopts = "-ra --strict-markers --strict-config"
 markers = [
     "slow: live system smoke tests, excluded from scripts/check.sh",
+    "bwrap: child-process read-only proof under bubblewrap; run by scripts/check.sh when available",
 ]
 
 [tool.ruff]
