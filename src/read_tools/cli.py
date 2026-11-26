@@ -65,6 +65,7 @@ from read_tools.executor import (
     HandlerResult,
 )
 from read_tools.native.config import HANDLERS as CONFIG_HANDLERS
+from read_tools.native.db import HANDLERS as DB_HANDLERS
 from read_tools.native.env import HANDLERS as ENV_HANDLERS
 from read_tools.native.files import HANDLERS as FILES_HANDLERS
 from read_tools.native.metrics import HANDLERS as METRICS_HANDLERS
@@ -177,6 +178,7 @@ def build_registry() -> HandlerRegistry:
         CONFIG_HANDLERS,
         ENV_HANDLERS,
         METRICS_HANDLERS,
+        DB_HANDLERS,
     ):
         for handler_id, handler in handlers.items():
             registry.register(handler_id, handler)

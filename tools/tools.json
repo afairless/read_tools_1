@@ -2004,6 +2004,113 @@
         "max_output_bytes": 262144,
         "timeout_seconds": 10
       }
+    },
+    {
+      "name": "sqlite_schema",
+      "title": "SQLite schema listing",
+      "category": "database",
+      "read_only": true,
+      "description": "Lists the tables and views of a local SQLite database with fixed read-only statements. Each table's column count comes from PRAGMA table_info. Never creates, alters, writes, or locks the database.",
+      "exec": {
+        "kind": "native",
+        "handler": "database.sqlite_schema"
+      },
+      "parameters": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "db_path"
+        ],
+        "properties": {
+          "db_path": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 4096,
+            "x-validator": "sandboxed-path",
+            "description": "Path to a regular SQLite database file."
+          },
+          "max_tables": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 500,
+            "default": 100,
+            "x-validator": "bounded-int",
+            "description": "Maximum number of tables and views to return (1-500)."
+          }
+        }
+      },
+      "returns": {
+        "type": "object",
+        "description": "Tables and views of one SQLite database, ordered by name.",
+        "required": [
+          "db_path",
+          "tables",
+          "count",
+          "truncated",
+          "wal",
+          "stale"
+        ],
+        "additionalProperties": false,
+        "properties": {
+          "db_path": {
+            "type": "string",
+            "description": "Validated path of the database that was inspected."
+          },
+          "tables": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "required": [
+                "name",
+                "type",
+                "columns"
+              ],
+              "additionalProperties": false,
+              "properties": {
+                "name": {
+                  "type": "string",
+                  "description": "Table or view name."
+                },
+                "type": {
+                  "type": "string",
+                  "enum": [
+                    "table",
+                    "view"
+                  ],
+                  "description": "sqlite_master object type."
+                },
+                "columns": {
+                  "type": "integer",
+                  "minimum": 0,
+                  "description": "Number of columns reported by PRAGMA table_info."
+                }
+              }
+            },
+            "description": "Tables and views, ordered by name."
+          },
+          "count": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "Number of entries in tables."
+          },
+          "truncated": {
+            "type": "boolean",
+            "description": "True when a cap stopped the listing."
+          },
+          "wal": {
+            "type": "boolean",
+            "description": "True when the database header declares WAL."
+          },
+          "stale": {
+            "type": "boolean",
+            "description": "True when a pre-existing -wal or -journal sidecar exists and immutable=1 therefore ignores unmerged content."
+          }
+        }
+      },
+      "limits": {
+        "max_output_bytes": 262144,
+        "deadline_seconds": 5
+      }
     }
   ]
 }

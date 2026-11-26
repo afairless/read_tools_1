@@ -82,7 +82,9 @@ SUBPROCESS_CALLABLES: Final[frozenset[str]] = frozenset(
 #: every other shipped tool. Adding a generated fixture tool here keeps the
 #: ``git_log``/``git_diff``/``git_show`` family accounted for; no existing
 #: tool may move in.
-GENERATED_FIXTURE_TOOLS: Final[frozenset[str]] = frozenset({"git_log", "git_diff", "git_show"})
+GENERATED_FIXTURE_TOOLS: Final[frozenset[str]] = frozenset(
+    {"git_log", "git_diff", "git_show", "sqlite_schema"}
+)
 
 #: The probe's audit hook lives in the child, so this process need not import
 #: or mutate anything to run it.

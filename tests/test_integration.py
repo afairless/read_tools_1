@@ -30,6 +30,7 @@ free of any dependency on the host's systemd or package manager.
 from __future__ import annotations
 
 import os
+import sqlite3
 from collections.abc import Mapping
 from dataclasses import replace
 from pathlib import Path
@@ -49,6 +50,7 @@ from read_tools.executor import (
     HandlerResult,
 )
 from read_tools.native import metrics
+from read_tools.native.db import SQLITE_SCHEMA_TOOL_NAME
 from read_tools.registry import HandlerRegistry
 
 REPO_ROOT: Final = Path(__file__).resolve().parents[1]
@@ -172,6 +174,18 @@ def git_show_call(repo: Path) -> dict[str, Any]:
     return {"repo_path": str(repo), "revision": "HEAD"}
 
 
+def build_sqlite_db(path: Path) -> Path:
+    """Create a two-table database and return its path."""
+    connection = sqlite3.connect(str(path))
+    try:
+        connection.execute("CREATE TABLE alpha (id INTEGER PRIMARY KEY, name TEXT)")
+        connection.execute("CREATE VIEW beta AS SELECT id FROM alpha")
+        connection.commit()
+    finally:
+        connection.close()
+    return path
+
+
 TOOL_NAMES: Final[tuple[str, ...]] = tuple(
     sorted(
         (
@@ -179,6 +193,7 @@ TOOL_NAMES: Final[tuple[str, ...]] = tuple(
             GIT_LOG_TOOL_NAME,
             GIT_DIFF_TOOL_NAME,
             GIT_SHOW_TOOL_NAME,
+            SQLITE_SCHEMA_TOOL_NAME,
         )
     )
 )
@@ -308,11 +323,13 @@ def calls(tmp_path: Path) -> dict[str, dict[str, Any]]:
     """
     repo = tmp_path / "repo"
     (repo / ".git").mkdir(parents=True)
+    database = build_sqlite_db(tmp_path / "fixture.sqlite")
     return {
         **representative_calls(),
         GIT_LOG_TOOL_NAME: git_log_call(repo),
         GIT_DIFF_TOOL_NAME: git_diff_call(repo),
         GIT_SHOW_TOOL_NAME: git_show_call(repo),
+        SQLITE_SCHEMA_TOOL_NAME: {"db_path": str(database)},
     }
 
 
@@ -378,7 +395,7 @@ def test_the_matrix_covers_exactly_the_shipped_catalog(
 ) -> None:
     """The integration matrix names every shipped tool, and nothing else."""
     assert set(calls) == set(catalog.tool_names)
-    assert len(TOOL_NAMES) == 19
+    assert len(TOOL_NAMES) == 20
     for tool in catalog.tools:
         assert tool.read_only is True
         assert tool.returns is not None
