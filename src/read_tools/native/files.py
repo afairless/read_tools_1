@@ -1,7 +1,7 @@
 """Native filesystem handlers (plan section 6, family 1).
 
-Rows 11-12 implement ``read_file`` and ``list_directory``; rows 13-14 add
-``stat_path`` and ``hash_file`` to this module and extend :data:`HANDLERS`.
+Rows 11-12 implement ``read_file`` and ``list_directory``; row 13 adds
+``stat_path`` and row 14 adds ``hash_file``; each extends :data:`HANDLERS`.
 
 The read-only contract is enforced here as well as in the executor:
 
@@ -40,13 +40,25 @@ them, and omits denied entries while counting them in ``meta.skipped``. Its
 plain single-directory listing. Hidden names start with ``.`` and are skipped
 unless ``include_hidden`` is true. Denied paths are checked before the hidden
 filter so a denied hidden entry is still visible in ``meta.skipped``.
+
+``stat_path`` is the third family-1 handler. It is ``lstat``-based and never
+follows a symlink: the sandboxed-path validator has already refused every
+symlink component, and the handler re-checks the final component as a wiring
+guard, so a symlink is reported with ``E_PATH_REFUSED`` rather than its
+target's metadata (plan section 6, R5). The result carries raw ``mode``, owner
+ids, size, ``mtime``/``ctime``/``atime`` and the ``is_*`` flags. User and group
+*names* are resolved only when ``resolve_names`` is true (default ``false``):
+the default path must not perform an NSS lookup, which can block or reach the
+network (T15, plan section 7.4).
 """
 
 from __future__ import annotations
 
 import codecs
+import grp
 import json
 import os
+import pwd
 import stat
 from collections import deque
 from collections.abc import Mapping
@@ -70,9 +82,11 @@ __all__ = [
     "LIST_DIRECTORY_HANDLER_ID",
     "MAGIC_WINDOW_BYTES",
     "READ_CHUNK_BYTES",
+    "STAT_PATH_HANDLER_ID",
     "classify_binary",
     "list_directory",
     "read_file",
+    "stat_path",
 ]
 
 #: Logical handler id of the catalog's ``read_file`` tool (plan section 5.1).
@@ -80,6 +94,9 @@ HANDLER_ID: Final = "filesystem.read_file"
 
 #: Logical handler id of the catalog's ``list_directory`` tool.
 LIST_DIRECTORY_HANDLER_ID: Final = "filesystem.list_directory"
+
+#: Logical handler id of the catalog's ``stat_path`` tool.
+STAT_PATH_HANDLER_ID: Final = "filesystem.stat_path"
 
 #: Plan section 6: classify at most this many leading bytes for magic values.
 MAGIC_WINDOW_BYTES: Final = 8192
@@ -580,6 +597,90 @@ def _listing_sort_value(entry: _Listing, sort_key: str) -> str | int | float:
     return entry.name
 
 
+# ---------------------------------------------------------------------------
+# stat_path (row 13)
+# ---------------------------------------------------------------------------
+
+
+def stat_path(context: DispatchContext) -> HandlerResult:
+    """Return ``lstat`` metadata for ``path`` without following any symlink.
+
+    The ``path`` argument has already passed the sandboxed-path validator, so
+    it is absolute, normalized and symlink-free. ``lstat`` is used regardless:
+    a dangling link, an in-root link and an escaping link all describe *the
+    link itself*, which is not something this tool reports. A final-component
+    symlink is therefore refused with ``E_PATH_REFUSED`` and the auditable
+    reason ``symlink_component``; the caller can use ``list_directory`` on the
+    parent directory to see symlink entries (plan section 6, R5).
+
+    ``resolve_names`` defaults to ``false`` and no name-service call is made on
+    that path. When it is ``true``, ``pwd``/``grp`` are consulted and an
+    unknown id or an NSS failure leaves the name ``null`` instead of failing
+    the call. Residual risk (plan section 7.4, T15): an NSS lookup can block
+    past ``deadline_seconds``, because a single syscall is not interruptible.
+
+    An ``lstat`` failure (``ENOENT``, ``EACCES``, ``ENOTDIR``) propagates so the
+    executor can map it through the closed errno table (plan section 7.3).
+    """
+    arguments = context.arguments
+    path = _string_argument(arguments, "path")
+    resolve_names = _bool_argument(arguments, "resolve_names", False)
+    if context.deadline is not None:
+        context.deadline.check()
+
+    info = os.lstat(path)
+    mode = info.st_mode
+    if stat.S_ISLNK(mode):
+        raise ExecutionError(
+            ErrorCode.E_PATH_REFUSED,
+            reason="symlink_component",
+            detail="final_component",
+        )
+
+    data: dict[str, object] = {
+        "path": path,
+        "type": _entry_type(mode),
+        "mode": mode,
+        "size": info.st_size,
+        "uid": info.st_uid,
+        "gid": info.st_gid,
+        "user": None,
+        "group": None,
+        "mtime": info.st_mtime,
+        "ctime": info.st_ctime,
+        "atime": info.st_atime,
+        "is_file": stat.S_ISREG(mode),
+        "is_dir": stat.S_ISDIR(mode),
+        "is_symlink": stat.S_ISLNK(mode),
+        "is_fifo": stat.S_ISFIFO(mode),
+        "is_socket": stat.S_ISSOCK(mode),
+        "is_device": stat.S_ISCHR(mode) or stat.S_ISBLK(mode),
+    }
+    if resolve_names:
+        data["user"], data["group"] = _resolve_owner_names(info.st_uid, info.st_gid)
+
+    payload = json.dumps(data, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    return HandlerResult(data=data, bytes_out=len(payload))
+
+
+def _resolve_owner_names(uid: int, gid: int) -> tuple[str | None, str | None]:
+    """Resolve ``uid``/``gid`` to names, returning ``None`` when unavailable.
+
+    Only called when ``resolve_names`` is true. A missing entry (``KeyError``)
+    or an NSS backend failure (``OSError``) is not fatal: the numeric ids are
+    always present, so the caller still has the answer it needs.
+    """
+    try:
+        user = pwd.getpwuid(uid).pw_name
+    except (KeyError, OSError):
+        user = None
+    try:
+        group = grp.getgrgid(gid).gr_name
+    except (KeyError, OSError):
+        group = None
+    return user, group
+
+
 def _string_argument(arguments: Mapping[str, object], name: str) -> str:
     """Return a string argument or fail through the closed error enum."""
     value = arguments.get(name)
@@ -644,4 +745,5 @@ def _positive_limit(limits: Mapping[str, int], key: str, fallback: int) -> int:
 HANDLERS: Final[Mapping[str, Handler]] = {
     HANDLER_ID: read_file,
     LIST_DIRECTORY_HANDLER_ID: list_directory,
+    STAT_PATH_HANDLER_ID: stat_path,
 }
