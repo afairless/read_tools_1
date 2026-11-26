@@ -12,9 +12,9 @@ shape it:
 
 The response envelope, sandboxed path policy, §7.2 parameter validators, the
 catalog loader (schema + linter validation, ``{cwd}``/``~`` expansion, and the
-OpenAI projection), and the dispatch pipeline with its in-memory audit trail
-are implemented so far; the public API is re-exported here so host programs
-import from one place:
+OpenAI projection), the dispatch pipeline with its in-memory audit trail, and
+the sixteen native/argv handlers of the shipped catalog are implemented; the
+public API is re-exported here so host programs import from one place:
 
     >>> from read_tools import Envelope, ErrorCode
     >>> Envelope.failure("read_file", ErrorCode.E_PATH_REFUSED).to_dict()["error"]["code"]

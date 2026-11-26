@@ -112,6 +112,7 @@ def _errno_map() -> dict[int, ErrorCode]:
     table: dict[int, ErrorCode] = {}
 
     def add(names: str, code: ErrorCode) -> None:
+        """Map each whitespace-separated ``errno`` name to ``code``."""
         for name in names.split():
             value = getattr(errno, name, None)
             if isinstance(value, int):

@@ -1,20 +1,112 @@
 # read_tools
 
 Read-only inspection tools for a local Linux system: a language-neutral tool
-catalog (`tools.json`) plus a reference Python executor. No tool may modify
-state, and no tool input may reach a shell.
+catalog (`tools/tools.json`) plus a reference Python executor. No tool may
+modify state, and no tool input may reach a shell.
 
-This is a **scaffold stub**. The catalog, executor, and full usage
-documentation are added by later steps of
-[`docs/research/read-only-tool-catalog-plan.md`](docs/research/read-only-tool-catalog-plan.md).
-The frozen prototype [`docs/research/tool.py`](docs/research/tool.py) is kept
-byte-identical as historical reference and is never imported or executed.
+The catalog is a single versioned JSON document. Every host resolves its
+logical handler ids through its own registry; the Python executor in
+`src/read_tools/` is the reference implementation. The frozen prototype
+[`docs/research/tool.py`](docs/research/tool.py) is kept byte-identical as
+historical reference and is never imported or executed.
+
+## What ships
+
+The v1 catalog contains exactly 16 tools, all `read_only: true`:
+
+| Family | Tools | Kind |
+| --- | --- | --- |
+| File and directory reads | `read_file`, `list_directory`, `stat_path`, `read_structured_config`, `hash_file` | native |
+| Search and discovery | `find_paths`, `search_text`, `command_available` | native |
+| Config and state inspection | `list_env_names`, `read_env_var`, `service_status`, `list_installed_packages` | native / argv |
+| System and process metrics | `disk_usage`, `memory_usage`, `load_average`, `list_processes` | native |
+
+"Native" means the handler runs in-process. "argv" means the executor runs one
+fixed, allowlisted binary from a catalog template; there is no shell and no
+caller-supplied command.
 
 ## Requirements
 
 - Linux (v1 is Linux-only; unsupported platforms return `E_UNSUPPORTED_PLATFORM`)
 - Python 3.12
 - [`uv`](https://docs.astral.sh/uv/) for the pinned environment and `uv.lock`
+
+The package is intentionally not installed as a distribution
+(`package = false` in `pyproject.toml`). For a module invocation, put `src/` on
+the import path; the example script bootstraps its own path.
+
+## Load and call the catalog
+
+### From the command line
+
+The CLI's logical program name is `read-tools`; in this checkout run it as a
+module:
+
+```bash
+PYTHONPATH=src uv run --frozen python -m read_tools.cli \
+  call read_file '{"path": "/etc/hostname"}'
+```
+
+The CLI prints one JSON envelope on stdout. `--explain` adds a human-readable
+audit explanation on stderr and never changes the envelope:
+
+```bash
+PYTHONPATH=src uv run --frozen python -m read_tools.cli --explain \
+  call read_file '{"path": "/etc/shadow"}'
+```
+
+The catalog path is selected in this order:
+
+1. `--catalog PATH`
+2. `READ_TOOLS_CATALOG`
+3. `READ_TOOLS_CATALOG_PATH` (compatibility alias)
+4. `tools/tools.json` next to the package
+
+Exit status is `0` for a successful envelope, `1` for a tool or argument
+failure, and `2` for a catalog load failure or an argparse usage error.
+
+### From Python
+
+```python
+from read_tools.catalog import load_catalog
+from read_tools.cli import build_executor
+
+catalog = load_catalog("tools/tools.json")  # schema + linter validation
+executor = build_executor(catalog)
+
+envelope = executor.call("read_file", {"path": "/etc/hostname"})
+print(envelope.to_dict())
+```
+
+`load_catalog` expands `~` and `{cwd}` in the document, so the checked-in file
+stays machine-independent. A refusal raises `CatalogError` carrying
+`E_INVALID_CATALOG`; the precise reason and violations are available for the
+audit record and `--explain`.
+
+For an OpenAI-compatible chat-completions request, use the model projection:
+
+```python
+model_tools = catalog.to_openai_tools()
+# [{"type": "function", "function": {...}}, ...]
+```
+
+The executor validates handler output against each tool's declared `returns`
+when `READ_TOOLS_STRICT_RETURNS=1`. The test suite and `scripts/check.sh` set
+that switch; production dispatch does not pay for it.
+
+### Offline example
+
+[`examples/load_and_call.py`](examples/load_and_call.py) reproduces the
+`tool.py` prompt end to end without a network, a model server, or a shell:
+
+```bash
+uv run --frozen python examples/load_and_call.py
+```
+
+It loads the catalog, projects the tool payload, replays a recorded
+`disk_usage` tool call through a stub transport, dispatches it through the real
+executor, and prints the envelope. An optional `--live` flag talks to a local
+OpenAI-compatible endpoint when one is running.
 
 ## Verification
 
@@ -25,34 +117,144 @@ bash scripts/check.sh --network   # also runs pip-audit
 ```
 
 `scripts/check.sh` runs, in order, `ruff check`, `ruff format --check`,
-`pyright`, `pytest` (with the `--cov-fail-under=95` gate once `src/read_tools/`
-exists), and the catalog linter once its files exist. Stages whose deliverables
-are not present yet are skipped with a printed notice.
+`pyright`, `pytest` (with the `--cov-fail-under=95` gate), the catalog linter,
+and — when `bwrap` is installed — the child-process read-only proof. Stages
+whose deliverables are not present are skipped with a printed notice.
 
 The default gate is network-free. `pip-audit` needs the advisory database, so
 it is opt-in via `--network`; a clean checkout can still be verified offline.
 
-## Assumptions and known risks (stub)
+## Adding a tool safely
+
+The v1 catalog is pinned to exactly 16 tools. Adding a 17th tool to the shipped
+catalog is a versioned catalog change, not a casual edit: update
+`EXPECTED_TOOL_COUNT`, the expected tool list in `tests/test_tools_json.py`,
+and the plan-derived expectations as well as the steps below. A host that
+maintains its own catalog can pass `expected_tool_count=` to `load_catalog`.
+
+Checklist for a new tool:
+
+1. **Choose native first.** Prefer an in-process handler. Use argv only when no
+   safe native interface exists, and only with an allowlisted binary.
+2. **Add the catalog object.** Extend `tools/tools.json` with the closed set of
+   keys: `name`, `title`, `category`, `read_only: true`, `description`, `exec`,
+   `parameters`, `returns`, and optional `limits`. Limits may only *lower* the
+   defaults in `limits_defaults`; a native tool may not declare
+   `timeout_seconds`, and an argv tool may not declare `deadline_seconds`.
+3. **Use a declared validator.** Every parameter must use one of the closed
+   `x-validator` names in `src/read_tools/validate.py`, or be constrained by
+   ordinary JSON Schema. Do not add a `command` parameter, a write verb, or a
+   free-form argv slot.
+4. **Implement the handler.** Add it to the appropriate module under
+   `src/read_tools/native/` or `src/read_tools/argv/`, publish it through that
+   module's `HANDLERS` map (native) or the matching argv runner, and give the
+   module and public handler a docstring. Use the `Deadline` object, respect
+   `max_*` limits, never write, never call `realpath`, and never use a shell.
+   Collecting tools must populate `meta.skipped` and `meta.errors`.
+5. **Keep argv templates fixed.** For an argv tool, put the binary in
+   `policy.binary_allowlist`, place `--` before the only substituted slot, use
+   `cwd: "/"`, `stdin: "devnull"`, and an explicit `env` that is exactly
+   `child_env` plus reviewed extras. The runner re-checks the template before
+   spawning.
+6. **Add tests.** Cover the handler directly, exercise the `returns` contract
+   under strict mode, add a representative call to
+   `tests/test_integration.py` and `tests/test_no_write.py`, and update the
+   poisoned-catalog tests if the new tool changes the attack surface. Then run
+   `bash scripts/check.sh`.
+7. **Re-check the policy.** A new allowed root, binary, deny pattern, or
+   validator is a security change. Deny patterns must satisfy the glob spec
+   below; an invalid pattern makes the loader refuse the whole catalog.
+
+The catalog is checked directly with:
+
+```bash
+uv run --frozen python tools/lint_catalog.py tools/tools.json
+```
+
+## Dropped capabilities (plan §6.1)
+
+Four v1 tools were dropped rather than exempted from the symlink rule. Each
+one's data source is a symlink on the target machine, so the uniform
+`deny-any-component` policy refuses it.
+
+| Dropped tool | Broken by | What callers can do in v1 |
+| --- | --- | --- |
+| `read_os_release` | `/etc/os-release → ../usr/lib/os-release` | `read_file` on `/usr/lib/os-release`, then split `KEY=value` yourself. |
+| `list_mounts` | `/proc/mounts → self/mounts` | No replacement in v1. |
+| `network_interfaces` | `/sys/class/net/<if> → ../../devices/…` | No replacement in v1. |
+| `listening_ports` | `/proc/net → self/net` | No replacement in v1. |
+
+This is a deliberate capability-for-guarantee trade: an agent cannot see mount
+points, network interfaces, or listening sockets in v1. Plan §17 records what
+would restore them (Landlock or `openat2`), and that work is a separate plan.
+
+## Residual risks (plan §16)
+
+1. **Hardlinks.** Denial is path-based. A hardlink inside an allowed root to a
+   denied inode is not detected. Kernel-enforced Landlock is deferred.
+2. **Blocking syscalls.** A single blocking syscall cannot be interrupted by
+   `deadline_seconds`: `statvfs` on a hung mount, NSS lookups, and some sysfs
+   reads can outlive the cooperative deadline. Mitigations are `O_NONBLOCK` on
+   opens, `resolve_names: false` by default, and no `/sys` root.
+3. **Child-process behaviour.** A Python audit hook cannot observe writes made
+   by `systemctl`, `rpm`, `dpkg-query`, or `pacman`. The optional `bwrap` job is
+   the only end-to-end proof; when `bwrap` is absent, `scripts/check.sh` prints
+   a loud skip notice and those writes remain unproven.
+4. **Denylist completeness.** Pattern-based secret denial is best-effort. It
+   cannot anticipate every secret-bearing path or environment name;
+   `read_env_var` additionally refuses `_FILE`-suffixed names and values that
+   are readable paths under a deny pattern.
+5. **Lost capability.** No mount, interface, or listening-socket visibility in
+   v1, as described above.
+6. **No behavioural portability.** A non-Python consumer must reimplement the
+   path validator and the glob matcher; this project's tests do not cover that
+   consumer's implementation.
+
+## Denied-path glob semantics
+
+The normative specification is
+[`docs/research/denied-path-glob-semantics.md`](docs/research/denied-path-glob-semantics.md);
+plan §15 is its summary. `policy.py` implements the matcher by hand and does
+not import `fnmatch`, `glob`, `pathlib`, or `subprocess`.
+
+In brief: `*` matches zero or more characters except `/`; `**` is a whole
+segment matching zero or more whole path segments; `?` matches one character
+except `/`; character classes support ranges and leading `!` negation. Patterns
+are anchored at the filesystem root (a leading `/` is optional), and there is
+no implicit `**/` prefix. Braces, backslash escapes, case folding, unicode
+normalization, and hidden-file exceptions are not supported. Matching is
+applied to the requested absolute path and to its `normpath` form; it is never
+applied to a `realpath`.
+
+Cross-check status: the 20-row decision table in the spec is copied verbatim
+into `tests/test_policy.py`; the path-policy tests also assert the matcher
+imports no glob library and calls no `realpath`. Every `denied_paths` entry in
+`tools/tools.json` is validated against the spec's §3.2 rules when the catalog
+is loaded. When changing a deny pattern, update the spec and its decision table
+first, then re-run the path-policy tests.
+
+## Design guarantees
 
 - **No writes.** The executor writes nothing: no logs, caches, temp files, or
   pid files. Audit records live in a bounded in-memory ring buffer.
-- **No shell.** Child processes, when unavoidable, receive argv arrays built
-  from templates; `shell=True` is never used.
-- **Symlinks are refused.** Acceptable paths have no symlink component, which
-  also means hardlinks to denied inodes cannot be detected by path checks
-  (residual risk; kernel-enforced Landlock is deferred).
-- **NSS.** `list_processes` does not resolve user/group names by default; no
-  name-service lookup happens on the default path. A single blocking syscall
-  cannot be interrupted, so cooperative deadlines are best-effort.
-- **Dependencies.** All tooling is pinned in `uv.lock`; vulnerability auditing
-  requires network access as described above.
+- **No shell.** Child processes receive argv arrays built from fixed templates;
+  `shell=True` is never used.
+- **No root.** Dispatch refuses privileged execution when
+  `deny_when_running_as_root` is set.
+- **Symlinks are refused.** An acceptable path has no symlink component. This
+  also means the final open uses `O_NOFOLLOW`.
+- **NSS is off by default.** `list_processes` does not resolve user/group names
+  unless `resolve_names: true`; a blocking NSS lookup cannot be interrupted.
+- **Dependencies are pinned.** All tooling is pinned in `uv.lock`; vulnerability
+  auditing requires network access as described above.
 
 ## Layout
 
 ```text
-src/read_tools/      # executor package (added by later steps)
-tools/               # catalog, JSON Schema, linter (added by later steps)
+src/read_tools/      # reference executor: catalog, policy, validators, handlers
+tools/               # catalog document, JSON Schema, catalog linter
+examples/            # offline load-and-call example
 scripts/check.sh     # verification gate
-tests/               # pytest suite
-docs/research/       # plan and frozen historical prototype
+tests/               # pytest suite and fixtures
+docs/research/       # plan, glob spec, frozen historical prototype
 ```
