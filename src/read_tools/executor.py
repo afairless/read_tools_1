@@ -27,12 +27,13 @@ symlink targets. Envelope messages stay the fixed literals from
 :mod:`read_tools.envelope`; detail lives in the audit record and in the
 ``details`` data object.
 
-Rows 9 and 10 split the original executor step: this module (row 9) owns the
-pipeline, registry seam, defaults, semantic checks, audit, and envelope; the
-bounded argv reader and :class:`~read_tools.executor.Deadline` arrive in row 10
-through :class:`CommandRunner`. A native handler is looked up by its logical
-catalog id in :class:`read_tools.registry.HandlerRegistry`: the catalog names a
-capability, the host decides whether it exists.
+Rows 9 and 10 split the original executor step: row 9 owns the pipeline,
+registry seam, defaults, semantic checks, audit, and envelope; row 10 adds the
+cooperative :class:`Deadline` handed to native handlers and the bounded
+:class:`BoundedCommandRunner` behind the :class:`CommandRunner` seam (plan
+§7.4, §7.5). A native handler is looked up by its logical catalog id in
+:class:`read_tools.registry.HandlerRegistry`: the catalog names a capability,
+the host decides whether it exists.
 """
 
 from __future__ import annotations
@@ -41,14 +42,19 @@ import contextlib
 import copy
 import errno
 import json
+import math
 import os
+import re
+import select
+import shutil
+import subprocess
 import threading
 import time
 from collections import deque
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
 from enum import StrEnum
-from typing import Any, Final, Protocol
+from typing import Any, Final, Protocol, cast
 
 from jsonschema import Draft202012Validator
 from jsonschema.exceptions import SchemaError
@@ -70,14 +76,19 @@ from read_tools.validate import (
 )
 
 __all__ = [
+    "ARGV_CHUNK_BYTES",
+    "ARGV_KILL_GRACE_SECONDS",
     "AUDIT_CAPACITY",
     "AuditOutcome",
     "AuditRecord",
+    "BoundedCommandRunner",
     "CommandRunner",
+    "Deadline",
     "DispatchContext",
     "ExecutionError",
     "Executor",
     "HandlerResult",
+    "build_argv",
     "merge_limits",
 ]
 
@@ -156,14 +167,102 @@ class HandlerResult:
 
 
 @dataclass(frozen=True, slots=True)
+class Deadline:
+    """A cooperative monotonic budget a native handler must not overrun.
+
+    Plan §7.4: a handler checks the deadline between iterations (per directory,
+    file, 64 KiB chunk, pid) and abandons work with ``E_DEADLINE_EXCEEDED``
+    when it expires. The budget is measured with a monotonic clock and cannot
+    be extended, reset, or paused — a handler receives a finished object.
+
+    ``seconds is None`` means "no deadline": :attr:`expired` stays ``False``
+    and :meth:`remaining` is infinite. A budget of ``0`` is already expired,
+    because the schema's limits are non-negative integers.
+
+    Residual risk (plan §7.4): a single blocking syscall cannot be
+    interrupted. A hung ``statvfs``, an NSS lookup, and some ``sysfs`` reads
+    can block past the deadline; the deadline bounds iteration, not I/O.
+    """
+
+    seconds: float | None = None
+    started: float | None = None
+    clock: Callable[[], float] = time.monotonic
+
+    def __post_init__(self) -> None:
+        """Validate the budget and capture the start time exactly once."""
+        if self.clock is None or not callable(self.clock):
+            raise TypeError("Deadline.clock must be callable")
+        if self.seconds is not None:
+            if isinstance(self.seconds, bool) or not isinstance(self.seconds, (int, float)):
+                raise TypeError("Deadline.seconds must be a number or None")
+            if not math.isfinite(self.seconds) or self.seconds < 0:
+                raise ValueError("Deadline.seconds must be finite and non-negative")
+            object.__setattr__(self, "seconds", float(self.seconds))
+        if self.started is None:
+            object.__setattr__(self, "started", float(self.clock()))
+        elif isinstance(self.started, bool) or not isinstance(self.started, (int, float)):
+            raise TypeError("Deadline.started must be a number or None")
+        else:
+            object.__setattr__(self, "started", float(self.started))
+
+    @classmethod
+    def from_limits(
+        cls,
+        limits: Mapping[str, int],
+        *,
+        clock: Callable[[], float] | None = None,
+    ) -> Deadline:
+        """Build a deadline from the merged ``deadline_seconds`` limit.
+
+        A limit map without ``deadline_seconds`` (argv tools carry
+        ``timeout_seconds`` instead) yields an unlimited deadline, so a
+        handler always receives an object and never needs a ``None`` check.
+        """
+        raw = limits.get("deadline_seconds") if isinstance(limits, Mapping) else None
+        seconds = float(raw) if isinstance(raw, int) and not isinstance(raw, bool) else None
+        return cls(seconds) if clock is None else cls(seconds, clock=clock)
+
+    def elapsed(self) -> float:
+        """Return whole seconds consumed since construction (never negative)."""
+        started = cast(float, self.started)
+        return max(0.0, float(self.clock()) - started)
+
+    def remaining(self) -> float:
+        """Return the seconds left before expiry, or ``inf`` when unlimited."""
+        if self.seconds is None:
+            return math.inf
+        return max(0.0, self.seconds - self.elapsed())
+
+    @property
+    def unlimited(self) -> bool:
+        """Return whether this deadline never expires."""
+        return self.seconds is None
+
+    @property
+    def expired(self) -> bool:
+        """Return whether the budget is exhausted."""
+        return self.seconds is not None and self.remaining() <= 0.0
+
+    def check(self) -> None:
+        """Raise the plan's deadline error when the budget is exhausted."""
+        if self.expired:
+            raise ExecutionError(
+                ErrorCode.E_DEADLINE_EXCEEDED,
+                reason="deadline_exceeded",
+            )
+
+
+@dataclass(frozen=True, slots=True)
 class DispatchContext:
     """The validated inputs a native handler receives.
 
     ``arguments`` contains only values that passed structural and semantic
     validation, with defaults applied; a ``sandboxed-path`` value is the
     normalized absolute path the component-wise ``lstat`` walk visited (plan
-    R5/T11). ``limits`` is the merged effective cap set. Row 10 adds a
-    cooperative ``Deadline`` to this context without changing handler shape.
+    R5/T11). ``limits`` is the merged effective cap set. ``deadline`` is the
+    cooperative budget of plan §7.4: a native handler checks it between
+    iterations; an argv runner enforces its own wall-clock timeout and leaves
+    this ``None``.
     """
 
     tool: str
@@ -171,6 +270,7 @@ class DispatchContext:
     limits: Mapping[str, int]
     policy: Policy
     handler_id: str | None = None
+    deadline: Deadline | None = None
 
     def __post_init__(self) -> None:
         """Detach the mutable members so a handler cannot poison the audit."""
@@ -220,6 +320,370 @@ class ExecutionError(Exception):
         self.detail = detail
         self.details = dict(details) if details is not None else None
         super().__init__(f"{code.value}: {reason}")
+
+
+#: Size of one incremental ``os.read`` chunk from a child pipe (plan §7.5).
+ARGV_CHUNK_BYTES: Final = 65536
+
+#: How long a child gets to honour SIGTERM before SIGKILL (plan §7.5).
+ARGV_KILL_GRACE_SECONDS: Final = 0.25
+
+#: Fallback caps when a caller supplies a limit map without the argv keys.
+_DEFAULT_ARGV_MAX_OUTPUT_BYTES: Final = 262144
+_DEFAULT_ARGV_TIMEOUT_SECONDS: Final = 15.0
+
+#: Longest single ``select`` wait, so an exited child is noticed promptly.
+_SELECT_POLL_SECONDS: Final = 0.05
+
+#: Placeholders substituted by argv slot values (``{unit}``).
+_ARGV_PLACEHOLDER_RE: Final = re.compile(r"\{([A-Za-z_][A-Za-z0-9_]*)\}")
+
+#: C0/C1 control characters stripped from child output, except tab and newline.
+_CONTROL_CHAR_RE: Final = re.compile(r"[\x00-\x08\x0b-\x1f\x7f-\x9f]")
+
+#: A ``Popen`` factory; injectable so a test can observe the exact syscall args.
+PopenFactory = Callable[..., subprocess.Popen[bytes]]
+
+
+def build_argv(tool: CatalogTool, arguments: Mapping[str, Any]) -> list[str]:
+    """Render ``tool.argv`` with only its named slots substituted.
+
+    Plan §7.5 / §9 Step 11: the rendered list is byte-identical to the
+    template except for ``{slot}`` values. Every substituted value already
+    passed a named validator, and an unknown or unfilled placeholder is a
+    wiring error (``E_INTERNAL``), never a pass-through to the child.
+    """
+    if not tool.argv:
+        raise ExecutionError(ErrorCode.E_INTERNAL, reason="argv_template_missing")
+    values = _slot_values(tool.slots, arguments)
+    rendered: list[str] = []
+    for item in tool.argv:
+        value = _ARGV_PLACEHOLDER_RE.sub(
+            lambda match: values.get(match.group(1), match.group(0)),
+            item,
+        )
+        if _ARGV_PLACEHOLDER_RE.search(value):
+            raise ExecutionError(ErrorCode.E_INTERNAL, reason="argv_placeholder_unresolved")
+        rendered.append(value)
+    return rendered
+
+
+def _slot_values(
+    slots: Mapping[str, Mapping[str, str]],
+    arguments: Mapping[str, Any],
+) -> dict[str, str]:
+    """Return the string value for each named argv slot.
+
+    ``from`` names the parameter whose validated value fills the slot. A slot
+    with no source or no supplied value cannot be rendered: substituting an
+    empty string would silently change the child's argv, so it is refused.
+    """
+    values: dict[str, str] = {}
+    for name, slot in slots.items():
+        source = slot.get("from") if isinstance(slot, Mapping) else None
+        if not isinstance(source, str) or source not in arguments:
+            raise ExecutionError(ErrorCode.E_INTERNAL, reason="argv_slot_missing", detail=str(name))
+        value = arguments[source]
+        if isinstance(value, bool) or not isinstance(value, (str, int)):
+            raise ExecutionError(
+                ErrorCode.E_INTERNAL,
+                reason="argv_slot_not_scalar",
+                detail=str(name),
+            )
+        values[name] = value if isinstance(value, str) else str(value)
+    return values
+
+
+class BoundedCommandRunner:
+    """The plan §7.5 argv executor: bounded output, bounded time, no shell.
+
+    The child is started with ``shell=False``, ``stdin=DEVNULL``,
+    ``stdout``/``stderr`` pipes, ``cwd="/"``, an explicit environment,
+    ``start_new_session=True`` and ``close_fds=True``. Output is read
+    incrementally in 64 KiB chunks with :func:`os.read`, never buffered by
+    :func:`subprocess.run`/``capture_output`` (finding B5). The child is
+    SIGTERMed the moment ``max_output_bytes`` is exceeded and SIGKILLed after a
+    short grace period if it ignores that signal.
+
+    Everything the runner needs is already validated: ``tool`` is the loaded
+    catalog entry (fixed argv template, slots, env), ``context.arguments`` holds
+    validator outputs only, and ``context.limits`` is the effective merged cap
+    set. The runner itself re-checks the two caps it enforces, so a limit map
+    mutated after validation cannot widen them.
+    """
+
+    __slots__ = (
+        "_base_env",
+        "_chunk_size",
+        "_clock",
+        "_default_max_output_bytes",
+        "_default_timeout_seconds",
+        "_kill_grace_seconds",
+        "_popen",
+        "_which",
+    )
+
+    def __init__(
+        self,
+        *,
+        popen: PopenFactory | None = None,
+        clock: Callable[[], float] | None = None,
+        which: Callable[..., str | None] | None = None,
+        base_env: Mapping[str, str] | None = None,
+        chunk_size: int = ARGV_CHUNK_BYTES,
+        kill_grace_seconds: float = ARGV_KILL_GRACE_SECONDS,
+        default_max_output_bytes: int = _DEFAULT_ARGV_MAX_OUTPUT_BYTES,
+        default_timeout_seconds: float = _DEFAULT_ARGV_TIMEOUT_SECONDS,
+    ) -> None:
+        """Bind the seams a test (or a host) may replace; validate the rest."""
+        if popen is not None and not callable(popen):
+            raise TypeError("popen must be callable or None")
+        if clock is not None and not callable(clock):
+            raise TypeError("clock must be callable or None")
+        if which is not None and not callable(which):
+            raise TypeError("which must be callable or None")
+        if base_env is not None and not isinstance(base_env, Mapping):
+            raise TypeError("base_env must be a mapping or None")
+        if isinstance(chunk_size, bool) or not isinstance(chunk_size, int):
+            raise TypeError("chunk_size must be an int")
+        if chunk_size < 1:
+            raise ValueError("chunk_size must be at least 1")
+        if isinstance(kill_grace_seconds, bool) or not isinstance(kill_grace_seconds, (int, float)):
+            raise TypeError("kill_grace_seconds must be a number")
+        if not math.isfinite(kill_grace_seconds) or kill_grace_seconds < 0:
+            raise ValueError("kill_grace_seconds must be finite and non-negative")
+        for name, value in (
+            ("default_max_output_bytes", default_max_output_bytes),
+            ("default_timeout_seconds", default_timeout_seconds),
+        ):
+            if isinstance(value, bool) or not isinstance(value, (int, float)):
+                raise TypeError(f"{name} must be a number")
+            if not math.isfinite(value) or value <= 0:
+                raise ValueError(f"{name} must be finite and positive")
+        self._popen = popen if popen is not None else subprocess.Popen
+        self._clock = clock if clock is not None else time.monotonic
+        self._which = which if which is not None else shutil.which
+        self._base_env = dict(base_env) if base_env is not None else {}
+        self._chunk_size = chunk_size
+        self._kill_grace_seconds = float(kill_grace_seconds)
+        self._default_max_output_bytes = int(default_max_output_bytes)
+        self._default_timeout_seconds = float(default_timeout_seconds)
+
+    def run(self, tool: CatalogTool, context: DispatchContext) -> HandlerResult:
+        """Run one argv tool and return its bounded, sanitised output.
+
+        ``data`` is ``{"stdout": str, "stderr": str}``; parsing belongs to the
+        tool-specific layer. Failures use the plan's closed codes:
+        ``E_BINARY_MISSING``, ``E_TIMEOUT``, ``E_UPSTREAM_FAILED``, and
+        ``E_INTERNAL`` for an invalid template.
+        """
+        argv = build_argv(tool, context.arguments)
+        env = {**self._base_env, **dict(tool.env)}
+        executable = self._resolve_binary(tool.binary, env)
+        max_output_bytes = _positive_int_limit(
+            context.limits,
+            "max_output_bytes",
+            self._default_max_output_bytes,
+        )
+        timeout_seconds = _positive_seconds_limit(
+            context.limits,
+            "timeout_seconds",
+            self._default_timeout_seconds,
+        )
+        deadline = Deadline(timeout_seconds, clock=self._clock)
+        if deadline.expired:
+            raise ExecutionError(ErrorCode.E_TIMEOUT, reason="timeout")
+
+        try:
+            process = self._popen(
+                argv,
+                executable=executable,
+                shell=False,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                cwd="/",
+                env=env,
+                start_new_session=True,
+                close_fds=True,
+                bufsize=0,
+            )
+        except FileNotFoundError:
+            raise ExecutionError(ErrorCode.E_BINARY_MISSING, reason="binary_unavailable") from None
+        except PermissionError:
+            raise ExecutionError(
+                ErrorCode.E_PERMISSION_DENIED,
+                reason="binary_not_executable",
+            ) from None
+
+        stdout, stderr, bytes_out, truncated, exit_code = self._collect(
+            process,
+            max_output_bytes=max_output_bytes,
+            deadline=deadline,
+        )
+        if exit_code != 0 and not truncated:
+            raise ExecutionError(
+                ErrorCode.E_UPSTREAM_FAILED,
+                reason="nonzero_exit",
+                details={"exit_code": exit_code},
+            )
+        return HandlerResult(
+            data={"stdout": stdout, "stderr": stderr},
+            truncated=truncated,
+            bytes_out=bytes_out,
+            exit_code=exit_code,
+        )
+
+    def _resolve_binary(self, binary: str | None, env: Mapping[str, str]) -> str:
+        """Resolve the catalog's bare binary name to an absolute path.
+
+        Resolution happens in Python so a missing program is
+        ``E_BINARY_MISSING`` rather than a ``FileNotFoundError`` mapping to
+        ``E_NOT_FOUND``. ``argv[0]`` stays byte-identical to the template:
+        the resolved path travels as ``Popen(executable=...)``.
+        """
+        if not isinstance(binary, str) or not binary:
+            raise ExecutionError(ErrorCode.E_INTERNAL, reason="argv_binary_missing")
+        search_path = env.get("PATH", os.defpath)
+        found = self._which(binary, path=search_path)
+        if not isinstance(found, str) or not found:
+            raise ExecutionError(
+                ErrorCode.E_BINARY_MISSING,
+                reason="binary_not_found",
+                details={"binary": binary},
+            )
+        return found
+
+    def _collect(
+        self,
+        process: subprocess.Popen[bytes],
+        *,
+        max_output_bytes: int,
+        deadline: Deadline,
+    ) -> tuple[str, str, int, bool, int]:
+        """Read both pipes incrementally until EOF, the cap, or the timeout."""
+        stdout = bytearray()
+        stderr = bytearray()
+        total = 0
+        truncated = False
+        stdout_fd: int | None = None
+        open_fds: dict[int, int] = {}
+        if process.stdout is not None:
+            stdout_fd = process.stdout.fileno()
+            open_fds[stdout_fd] = stdout_fd
+        if process.stderr is not None:
+            stderr_fd = process.stderr.fileno()
+            open_fds[stderr_fd] = stderr_fd
+        try:
+            for fd in open_fds:
+                os.set_blocking(fd, False)
+            while open_fds and not truncated:
+                wait = min(deadline.remaining(), _SELECT_POLL_SECONDS)
+                if wait <= 0.0:
+                    self._terminate(process)
+                    raise ExecutionError(ErrorCode.E_TIMEOUT, reason="timeout")
+                readable, _, _ = select.select(list(open_fds), [], [], wait)
+                if not readable:
+                    if process.poll() is not None:
+                        break
+                    continue
+                for fd in readable:
+                    try:
+                        chunk = os.read(fd, self._chunk_size)
+                    except BlockingIOError:
+                        continue
+                    if not chunk:
+                        del open_fds[fd]
+                        continue
+                    room = max_output_bytes - total
+                    if len(chunk) > room:
+                        chunk = chunk[:room]
+                        truncated = True
+                    buffer = stdout if fd == stdout_fd else stderr
+                    buffer += chunk
+                    total += len(chunk)
+                    if truncated:
+                        break
+            if truncated:
+                self._terminate(process)
+            exit_code = self._wait(process, deadline)
+        finally:
+            for stream in (process.stdout, process.stderr):
+                if stream is not None:
+                    with contextlib.suppress(OSError):
+                        stream.close()
+        return (
+            _sanitise_output(bytes(stdout)),
+            _sanitise_output(bytes(stderr)),
+            total,
+            truncated,
+            exit_code,
+        )
+
+    def _wait(self, process: subprocess.Popen[bytes], deadline: Deadline) -> int:
+        """Reap the child, converting a timeout into ``E_TIMEOUT``."""
+        wait_for = deadline.remaining()
+        if deadline.unlimited:
+            wait_for = self._default_timeout_seconds
+        if wait_for <= 0.0:
+            self._terminate(process)
+            raise ExecutionError(ErrorCode.E_TIMEOUT, reason="timeout")
+        try:
+            return int(process.wait(timeout=max(wait_for, _SELECT_POLL_SECONDS)))
+        except subprocess.TimeoutExpired:
+            self._terminate(process)
+            raise ExecutionError(ErrorCode.E_TIMEOUT, reason="timeout") from None
+
+    def _terminate(self, process: subprocess.Popen[bytes]) -> None:
+        """SIGTERM the child, then SIGKILL it after the grace period."""
+        if process.poll() is not None:
+            return
+        with contextlib.suppress(OSError):
+            process.terminate()
+        try:
+            process.wait(timeout=self._kill_grace_seconds)
+            return
+        except subprocess.TimeoutExpired:
+            pass
+        with contextlib.suppress(OSError):
+            process.kill()
+        with contextlib.suppress(OSError, subprocess.TimeoutExpired):
+            process.wait(timeout=self._kill_grace_seconds)
+
+
+def _sanitise_output(raw: bytes) -> str:
+    """Decode child output lossily and strip control characters (§7.1 step 8)."""
+    return _CONTROL_CHAR_RE.sub("", raw.decode("utf-8", errors="replace"))
+
+
+def _positive_int_limit(
+    limits: Mapping[str, int],
+    key: str,
+    fallback: int,
+) -> int:
+    """Return a positive integer limit, or the runner's fallback when absent."""
+    value = limits.get(key)
+    if value is None:
+        return fallback
+    if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
+        raise ExecutionError(ErrorCode.E_INTERNAL, reason="invalid_limit", detail=key)
+    return value
+
+
+def _positive_seconds_limit(
+    limits: Mapping[str, int],
+    key: str,
+    fallback: float,
+) -> float:
+    """Return a positive wall-clock limit in seconds, or the runner fallback."""
+    value = limits.get(key)
+    if value is None:
+        return fallback
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ExecutionError(ErrorCode.E_INTERNAL, reason="invalid_limit", detail=key)
+    if not math.isfinite(value) or value <= 0:
+        raise ExecutionError(ErrorCode.E_INTERNAL, reason="invalid_limit", detail=key)
+    return float(value)
 
 
 class _Rejection(Exception):
@@ -615,6 +1079,9 @@ class Executor:
             limits=limits,
             policy=self.catalog.policy,
             handler_id=tool.handler,
+            # Native handlers get a cooperative budget (§7.4). The argv runner
+            # enforces its own wall-clock timeout from ``timeout_seconds``.
+            deadline=Deadline.from_limits(limits) if tool.exec_kind != "argv" else None,
         )
         if tool.exec_kind == "argv":
             if self._command_runner is None:

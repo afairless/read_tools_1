@@ -47,14 +47,19 @@ from read_tools.envelope import (
     error_from_os_error,
 )
 from read_tools.executor import (
+    ARGV_CHUNK_BYTES,
+    ARGV_KILL_GRACE_SECONDS,
     AUDIT_CAPACITY,
     AuditOutcome,
     AuditRecord,
+    BoundedCommandRunner,
     CommandRunner,
+    Deadline,
     DispatchContext,
     ExecutionError,
     Executor,
     HandlerResult,
+    build_argv,
     merge_limits,
 )
 from read_tools.policy import (
@@ -96,6 +101,8 @@ from read_tools.validate import (
 )
 
 __all__ = [
+    "ARGV_CHUNK_BYTES",
+    "ARGV_KILL_GRACE_SECONDS",
     "AUDIT_CAPACITY",
     "CWD_PLACEHOLDER",
     "DEFAULT_SCHEMA_PATH",
@@ -111,11 +118,13 @@ __all__ = [
     "VALIDATOR_NAMES",
     "AuditOutcome",
     "AuditRecord",
+    "BoundedCommandRunner",
     "Catalog",
     "CatalogError",
     "CatalogTool",
     "CatalogViolation",
     "CommandRunner",
+    "Deadline",
     "DenyMatch",
     "DispatchContext",
     "Envelope",
@@ -135,6 +144,7 @@ __all__ = [
     "RegistryError",
     "ValidationError",
     "ValidatorName",
+    "build_argv",
     "code_for_errno",
     "code_for_os_error",
     "denies",
