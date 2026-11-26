@@ -444,12 +444,21 @@ class Policy:
     never widen what a call sees. The loader already rejects ``/bin``,
     ``/sbin`` and ``/lib`` in that value; the mapping is frozen here so a
     handler cannot mutate the policy it was given.
+
+    ``denied_env_patterns`` is the catalog's best-effort environment-name
+    filter (plan section 5.3). It lives on the policy for the same reason as
+    ``child_env``: ``list_env_names`` and ``read_env_var`` must filter names
+    with exactly the patterns the catalog declared, and a handler must not
+    reach back into a catalog document to look them up. Patterns are kept in
+    declaration order because ``match`` fails closed on an invalid pattern
+    and the first hit is what diagnostics report.
     """
 
     allowed_roots: tuple[str, ...]
     denied_paths: tuple[str, ...] = ()
     cwd: str = field(default_factory=os.getcwd)
     child_env: Mapping[str, str] = field(default_factory=dict)
+    denied_env_patterns: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
         """Normalize roots/cwd and reject unsafe or invalid policy data."""
@@ -459,10 +468,14 @@ class Policy:
         patterns = tuple(self.denied_paths)
         for pattern in patterns:
             validate_pattern(pattern)
+        env_patterns = tuple(self.denied_env_patterns)
+        if any(not isinstance(pattern, str) for pattern in env_patterns):
+            raise ValueError("denied_env_patterns must contain strings")
         object.__setattr__(self, "allowed_roots", roots)
         object.__setattr__(self, "denied_paths", patterns)
         object.__setattr__(self, "cwd", _normalize_cwd(self.cwd))
         object.__setattr__(self, "child_env", _normalize_child_env(self.child_env))
+        object.__setattr__(self, "denied_env_patterns", env_patterns)
 
     def denies(self, path: str) -> bool:
         """Return whether this policy's deny list refuses ``path``."""

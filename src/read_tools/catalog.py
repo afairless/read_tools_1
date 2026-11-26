@@ -353,6 +353,7 @@ class Catalog:
 
         policy_block = _mapping_or_empty(expanded.get("policy"))
         child_env = _string_mapping(policy_block.get("child_env"))
+        denied_env_patterns = tuple(_strings(policy_block.get("denied_env_patterns")))
         try:
             policy = Policy(
                 allowed_roots=tuple(_strings(policy_block.get("allowed_roots"))),
@@ -361,6 +362,9 @@ class Catalog:
                 # ``command_available`` searches this PATH, never the host's:
                 # the policy a handler receives must carry it (plan section 6).
                 child_env=child_env,
+                # The env-name tools filter with exactly these patterns; a
+                # handler must not re-read the catalog mid-call.
+                denied_env_patterns=denied_env_patterns,
             )
         except ValueError as exc:
             raise CatalogError(
@@ -383,7 +387,7 @@ class Catalog:
             policy=policy,
             limits_defaults=_integer_mapping(expanded.get("limits_defaults")),
             tools=tools,
-            denied_env_patterns=tuple(_strings(policy_block.get("denied_env_patterns"))),
+            denied_env_patterns=denied_env_patterns,
             child_env=child_env,
             binary_allowlist=tuple(_strings(policy_block.get("binary_allowlist"))),
             deny_when_running_as_root=policy_block.get("deny_when_running_as_root") is not False,
