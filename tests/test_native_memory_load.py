@@ -49,6 +49,7 @@ from read_tools.native.metrics import (
     DISK_USAGE_HANDLER_ID,
     HANDLERS,
     KIB_BYTES,
+    LIST_PROCESSES_HANDLER_ID,
     LOAD_AVERAGE_HANDLER_ID,
     MEMORY_USAGE_HANDLER_ID,
     PROC_ROOT,
@@ -332,13 +333,14 @@ def recorded_proc(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Path:
 
 
 def test_handler_ids_and_mapping_are_the_catalog_contract() -> None:
-    """The logical ids are dotted and the module maps all three metrics tools."""
+    """The logical ids are dotted and the module maps every metrics tool."""
     assert MEMORY_USAGE_HANDLER_ID == "system.memory_usage"
     assert LOAD_AVERAGE_HANDLER_ID == "system.load_average"
     assert set(HANDLERS) == {
         DISK_USAGE_HANDLER_ID,
         MEMORY_USAGE_HANDLER_ID,
         LOAD_AVERAGE_HANDLER_ID,
+        LIST_PROCESSES_HANDLER_ID,
     }
     assert HANDLERS[MEMORY_USAGE_HANDLER_ID] is memory_usage
     assert HANDLERS[LOAD_AVERAGE_HANDLER_ID] is load_average

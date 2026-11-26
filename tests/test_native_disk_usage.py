@@ -48,6 +48,7 @@ from read_tools.native.metrics import (
     DEFAULT_MAX_OUTPUT_BYTES,
     DISK_USAGE_HANDLER_ID,
     HANDLERS,
+    LIST_PROCESSES_HANDLER_ID,
     LOAD_AVERAGE_HANDLER_ID,
     MEMORY_USAGE_HANDLER_ID,
     disk_usage,
@@ -271,6 +272,7 @@ def test_handler_id_and_mapping_are_the_catalog_contract() -> None:
         DISK_USAGE_HANDLER_ID,
         MEMORY_USAGE_HANDLER_ID,
         LOAD_AVERAGE_HANDLER_ID,
+        LIST_PROCESSES_HANDLER_ID,
     }
     assert HANDLERS[DISK_USAGE_HANDLER_ID] is disk_usage
 

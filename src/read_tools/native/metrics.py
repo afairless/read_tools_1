@@ -1,8 +1,8 @@
 """Native system-metrics handlers (plan section 6, family 4).
 
 Row 20 implements ``disk_usage``; row 21 adds ``memory_usage`` and
-``load_average``. All three contribute to :data:`HANDLERS`. A later row adds
-``list_processes`` (row 22) to this module.
+``load_average``; row 22 adds ``list_processes``. All four contribute to
+:data:`HANDLERS`.
 
 ``disk_usage`` answers "how much space is left here?" with :func:`os.statvfs`
 and never spawns ``df`` (plan section 6): a child process would need an
@@ -48,6 +48,37 @@ deadline, and a missing ``/proc`` is ``E_UNSUPPORTED_PLATFORM`` because the
 fixed path is not caller-controlled. ``btime`` is the raw boot epoch in
 seconds; no timezone conversion is applied, so the value is reproducible.
 
+``list_processes`` answers "what is running?" by walking ``/proc`` in process —
+never ``ps`` (plan section 6). Only numeric directories that are not symlinks
+are candidate processes; kernel bookkeeping entries (``self``,
+``thread-self``, ``net``, ``mounts``, ``sys`` …) are ignored because they are
+not processes and therefore not lost data.
+
+``/proc/<pid>/stat`` is parsed from the **last** ``)``, not the first, so a
+``comm`` containing spaces or parentheses cannot shift the field positions
+(finding M9): the kernel writes ``pid (comm) state ppid …`` and only the final
+``)`` is guaranteed to close the name. A stat line whose leading pid does not
+match the directory, whose ``comm`` is empty, or whose numeric fields are
+missing or non-numeric is ``E_PARSE_FAILED`` rather than a plausible-looking
+record.
+
+A numeric pid that disappears between ``scandir`` and its ``stat`` read, or one
+whose directory cannot be read (``hidepid``, ``EACCES``), is counted in
+``meta.skipped`` and never aborts the listing (finding M23). The result is a
+sortable snapshot: ``cpu`` orders by cumulative CPU seconds
+(``utime + stime``, divided by ``SC_CLK_TCK``), ``mem`` by resident set size
+(pages times ``SC_PAGE_SIZE``), ``pid`` numerically; ties always break on ``pid``
+in the requested direction, so the same procfs state produces the same order.
+No instantaneous CPU percentage is fabricated, because that needs two samples
+over a time window this single-shot tool does not own.
+
+User and group names are resolved only when ``resolve_names`` is ``true``
+(default ``false``), which is the T15 guard against an NSS/LDAP lookup acting
+as a covert network call or hang. The numeric owner comes from the pid
+directory's own ``lstat``; an unknown id or an NSS failure leaves the name
+``null`` instead of failing the call. Residual risk (plan section 7.4): an NSS
+lookup can outlive ``deadline_seconds`` because it is not interruptible.
+
 The human-readable strings (``total_human`` and friends) are computed **by us**,
 not asked of a binary: binary units, one decimal above 1024 bytes. Formatting is
 deterministic and locale-independent, so the same filesystem state always
@@ -69,11 +100,14 @@ cooperative deadline is checked before the probe and bounds nothing inside it.
 from __future__ import annotations
 
 import errno
+import grp
 import json
 import math
 import os
+import pwd
 import stat
 from collections.abc import Mapping
+from dataclasses import dataclass, replace
 from typing import Final
 
 from read_tools.envelope import ErrorCode
@@ -84,15 +118,20 @@ from read_tools.registry import Handler
 __all__ = [
     "DEFAULT_MAX_INPUT_BYTES",
     "DEFAULT_MAX_OUTPUT_BYTES",
+    "DEFAULT_PROCESS_LIMIT",
     "DISK_USAGE_HANDLER_ID",
     "HANDLERS",
     "KIB_BYTES",
+    "LIST_PROCESSES_HANDLER_ID",
     "LOAD_AVERAGE_HANDLER_ID",
+    "MAX_PROCESS_LIMIT",
     "MEMINFO_FIELDS",
     "MEMORY_USAGE_HANDLER_ID",
+    "PROCESS_FIELDS",
     "PROC_ROOT",
     "disk_usage",
     "human_bytes",
+    "list_processes",
     "load_average",
     "memory_usage",
 ]
@@ -102,12 +141,56 @@ __all__ = [
 DISK_USAGE_HANDLER_ID: Final = "system.disk_usage"
 MEMORY_USAGE_HANDLER_ID: Final = "system.memory_usage"
 LOAD_AVERAGE_HANDLER_ID: Final = "system.load_average"
+LIST_PROCESSES_HANDLER_ID: Final = "system.list_processes"
 
 #: Fallback used when a context carries no merged ``max_output_bytes`` limit.
 DEFAULT_MAX_OUTPUT_BYTES: Final = 262144
 
 #: Fallback used when a context carries no merged ``max_input_bytes`` limit.
 DEFAULT_MAX_INPUT_BYTES: Final = 1048576
+
+#: Fallback used when a context carries no merged ``max_visited`` budget.
+DEFAULT_MAX_VISITED: Final = 50000
+
+#: Plan section 6: ``list_processes.limit`` is capped at 200; the default
+#: returns every process on an ordinary host in one snapshot.
+MAX_PROCESS_LIMIT: Final = 200
+DEFAULT_PROCESS_LIMIT: Final = 200
+
+#: The closed set of process-record fields (plan section 6: the ``fields``
+#: parameter is a closed subset of this tuple). Output keeps this order.
+PROCESS_FIELDS: Final[tuple[str, ...]] = (
+    "pid",
+    "comm",
+    "state",
+    "ppid",
+    "cpu_seconds",
+    "rss_bytes",
+    "vsize_bytes",
+    "threads",
+    "user",
+    "group",
+)
+
+#: Closed sort/order enums, and the record attribute each ``sort`` names.
+_PROCESS_SORTS: Final[tuple[str, ...]] = ("cpu", "mem", "pid")
+_PROCESS_ORDERS: Final[tuple[str, ...]] = ("asc", "desc")
+_SORT_ATTRIBUTES: Final[Mapping[str, str]] = {
+    "cpu": "cpu_seconds",
+    "mem": "rss_bytes",
+    "pid": "pid",
+}
+
+#: ``/proc/<pid>/stat`` has 52 fields; fields 3..24 are the ones we need and
+#: index 21 (``rss``) is the last. Anything shorter is a truncated document.
+_STAT_FIELDS_REQUIRED: Final = 22
+
+#: Fallbacks for a host where ``os.sysconf`` cannot answer. The values are the
+#: POSIX defaults Linux uses in practice; they are only reached in a broken
+#: libc, where failing the whole listing would be less useful than the jiffies
+#: and page units the kernel normally reports.
+_FALLBACK_CLK_TCK: Final = 100
+_FALLBACK_PAGE_BYTES: Final = 4096
 
 #: Procfs is a fixed, caller-independent source. Tests monkeypatch this to a
 #: fixture directory so every parsing branch runs against recorded bytes.
@@ -135,6 +218,31 @@ _PROC_CHUNK_BYTES: Final = 65536
 #: Binary unit ladder for the human-readable strings. ``B`` is exact; the rest
 #: are scaled by 1024 and printed with one decimal.
 _UNITS: Final = ("B", "KiB", "MiB", "GiB", "TiB", "PiB", "EiB")
+
+
+@dataclass(frozen=True, slots=True)
+class _ProcessRecord:
+    """One parsed ``/proc/<pid>/stat`` record.
+
+    The dataclass keeps the record typed while it is sorted and projected, so
+    the ``fields`` subset never turns into stringly-typed dictionary access.
+    ``user``/``group`` are ``None`` unless ``resolve_names`` asked for NSS.
+    """
+
+    pid: int
+    comm: str
+    state: str
+    ppid: int
+    cpu_seconds: float
+    rss_bytes: int
+    vsize_bytes: int
+    threads: int
+    user: str | None = None
+    group: str | None = None
+
+    def as_mapping(self, fields: frozenset[str]) -> dict[str, object]:
+        """Return the requested fields in the canonical :data:`PROCESS_FIELDS` order."""
+        return {name: getattr(self, name) for name in PROCESS_FIELDS if name in fields}
 
 
 def disk_usage(context: DispatchContext) -> HandlerResult:
@@ -294,6 +402,68 @@ def load_average(context: DispatchContext) -> HandlerResult:
     )
 
 
+def list_processes(context: DispatchContext) -> HandlerResult:
+    """Return a sorted snapshot of the processes visible in ``/proc``.
+
+    The tool takes no path: ``/proc`` is a fixed, caller-independent source, so
+    a missing procfs is ``E_UNSUPPORTED_PLATFORM``, not a path refusal. Only
+    numeric, non-symlink directories are read; a pid that vanishes or becomes
+    unreadable is counted in ``meta.skipped`` (finding M23) and never aborts
+    the listing.
+
+    ``sort``/``order``/``limit`` and the closed ``fields`` subset are
+    re-validated here as a wiring guard, because a handler reached without the
+    executor must still refuse a value outside the plan's enums. Ties break on
+    ``pid`` in the requested direction, so the payload is reproducible.
+
+    ``resolve_names`` defaults to ``false`` and makes no name-service call; see
+    the module docstring for the T15 rationale.
+    """
+    arguments = context.arguments
+    sort_key = _enum_argument(arguments, "sort", "pid", _PROCESS_SORTS)
+    order = _enum_argument(arguments, "order", "asc", _PROCESS_ORDERS)
+    limit = _bounded_int_argument(
+        arguments,
+        "limit",
+        DEFAULT_PROCESS_LIMIT,
+        minimum=1,
+        maximum=MAX_PROCESS_LIMIT,
+    )
+    fields = _fields_argument(arguments)
+    resolve_names = _bool_argument(arguments, "resolve_names", False)
+    _check_deadline(context.deadline)
+
+    records, skipped, truncated = _scan_processes(context, resolve_names=resolve_names)
+    _check_deadline(context.deadline)
+
+    attribute = _SORT_ATTRIBUTES[sort_key]
+    records.sort(
+        key=lambda record: (getattr(record, attribute), record.pid),
+        reverse=order == "desc",
+    )
+    if len(records) > limit:
+        records = records[:limit]
+        truncated = True
+
+    selected = [record.as_mapping(fields) for record in records]
+    data: dict[str, object] = {
+        "processes": selected,
+        "count": len(selected),
+        "truncated": truncated,
+    }
+    return HandlerResult(
+        data=data,
+        truncated=truncated,
+        skipped=skipped,
+        bytes_out=_encoded_size(
+            data,
+            max_output_bytes=_positive_limit(
+                context.limits, "max_output_bytes", DEFAULT_MAX_OUTPUT_BYTES
+            ),
+        ),
+    )
+
+
 def human_bytes(count: int) -> str:
     """Format a non-negative byte count with binary units.
 
@@ -333,10 +503,8 @@ def _read_proc_text(name: str, context: DispatchContext) -> str:
     is not caller-controlled.
     """
     path = os.path.join(PROC_ROOT, name)
-    max_input_bytes = _positive_limit(context.limits, "max_input_bytes", DEFAULT_MAX_INPUT_BYTES)
-    flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK
     try:
-        fd = os.open(path, flags)
+        fd = _open_proc_file(path)
     except FileNotFoundError:
         raise ExecutionError(
             ErrorCode.E_UNSUPPORTED_PLATFORM, reason="procfs_unavailable", detail=name
@@ -348,32 +516,42 @@ def _read_proc_text(name: str, context: DispatchContext) -> str:
             ) from None
         raise
     try:
-        info = os.fstat(fd)
-        if not stat.S_ISREG(info.st_mode):
-            raise ExecutionError(
-                ErrorCode.E_NOT_REGULAR_FILE, reason="not_regular_file", detail=name
-            )
-        chunks: list[bytes] = []
-        bytes_read = 0
-        while True:
-            _check_deadline(context.deadline)
-            remaining = max_input_bytes - bytes_read
-            if remaining <= 0:
-                if os.read(fd, 1):
-                    raise ExecutionError(
-                        ErrorCode.E_TOO_LARGE,
-                        reason="input_cap_exceeded",
-                        detail=name,
-                    )
-                break
-            chunk = os.read(fd, min(_PROC_CHUNK_BYTES, remaining))
-            if not chunk:
-                break
-            chunks.append(chunk)
-            bytes_read += len(chunk)
-        return b"".join(chunks).decode("utf-8", errors="replace")
+        return _read_regular_fd(fd, name, context)
     finally:
         os.close(fd)
+
+
+def _open_proc_file(path: str) -> int:
+    """Open a procfs file read-only, non-blocking and without following a link."""
+    flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK
+    return os.open(path, flags)
+
+
+def _read_regular_fd(fd: int, label: str, context: DispatchContext) -> str:
+    """Read an open procfs fd within ``max_input_bytes`` and the deadline."""
+    max_input_bytes = _positive_limit(context.limits, "max_input_bytes", DEFAULT_MAX_INPUT_BYTES)
+    info = os.fstat(fd)
+    if not stat.S_ISREG(info.st_mode):
+        raise ExecutionError(ErrorCode.E_NOT_REGULAR_FILE, reason="not_regular_file", detail=label)
+    chunks: list[bytes] = []
+    bytes_read = 0
+    while True:
+        _check_deadline(context.deadline)
+        remaining = max_input_bytes - bytes_read
+        if remaining <= 0:
+            if os.read(fd, 1):
+                raise ExecutionError(
+                    ErrorCode.E_TOO_LARGE,
+                    reason="input_cap_exceeded",
+                    detail=label,
+                )
+            break
+        chunk = os.read(fd, min(_PROC_CHUNK_BYTES, remaining))
+        if not chunk:
+            break
+        chunks.append(chunk)
+        bytes_read += len(chunk)
+    return b"".join(chunks).decode("utf-8", errors="replace")
 
 
 def _parse_meminfo(text: str) -> dict[str, int]:
@@ -448,6 +626,173 @@ def _parse_btime(text: str) -> int:
     raise ExecutionError(ErrorCode.E_PARSE_FAILED, reason="missing_btime")
 
 
+def _scan_processes(
+    context: DispatchContext,
+    *,
+    resolve_names: bool,
+) -> tuple[list[_ProcessRecord], int, bool]:
+    """Walk ``/proc`` once and return ``(records, skipped, truncated)``.
+
+    Discovery is sorted by entry name so a ``max_visited`` cutoff is
+    deterministic. Non-numeric names and symlinked entries are not processes and
+    are ignored; a numeric pid whose directory or ``stat`` file disappears, or
+    that the kernel refuses to expose, increments ``skipped`` (finding M23).
+    ``truncated`` reports that the scan budget, not the caller's ``limit``, ended
+    the walk; the caller ORs in its own limit truncation.
+    """
+    max_visited = _positive_limit(context.limits, "max_visited", DEFAULT_MAX_VISITED)
+    records: list[_ProcessRecord] = []
+    skipped = 0
+    visited = 0
+    truncated = False
+    try:
+        with os.scandir(PROC_ROOT) as iterator:
+            entries = sorted(iterator, key=lambda entry: entry.name)
+    except FileNotFoundError:
+        raise ExecutionError(
+            ErrorCode.E_UNSUPPORTED_PLATFORM, reason="procfs_unavailable"
+        ) from None
+
+    for entry in entries:
+        _check_deadline(context.deadline)
+        name = entry.name
+        if not name.isascii() or not name.isdigit():
+            continue
+        visited += 1
+        if visited > max_visited:
+            truncated = True
+            break
+        pid = int(name, 10)
+        try:
+            if not entry.is_dir(follow_symlinks=False):
+                continue
+            info = entry.stat(follow_symlinks=False)
+        except OSError:
+            skipped += 1
+            continue
+        text = _read_process_stat(pid, context)
+        if text is None:
+            skipped += 1
+            continue
+        record = _parse_process_stat(text, pid=pid)
+        if resolve_names:
+            user, group = _resolve_process_owner(info.st_uid, info.st_gid)
+            record = replace(record, user=user, group=group)
+        records.append(record)
+    _check_deadline(context.deadline)
+    return records, skipped, truncated
+
+
+def _read_process_stat(pid: int, context: DispatchContext) -> str | None:
+    """Read one ``/proc/<pid>/stat``, or return ``None`` when the pid vanished.
+
+    The pid directory was required to be a real directory before this call, and
+    ``O_NOFOLLOW`` still refuses a final symlink. ``ENOENT``, ``ESRCH``,
+    ``ENOTDIR`` and ``EACCES`` mean the process is gone or invisible; they are
+    reported as a skip, not as a failure of the whole listing (finding M23).
+    A malformed read (non-regular file, over-cap input, expired deadline) keeps
+    the strict error codes the other procfs readers use.
+    """
+    label = f"{pid}/{_STAT_FILE}"
+    path = os.path.join(PROC_ROOT, str(pid), _STAT_FILE)
+    try:
+        fd = _open_proc_file(path)
+    except FileNotFoundError:
+        return None
+    except PermissionError:
+        return None
+    except OSError as exc:
+        if exc.errno in (errno.ELOOP, errno.ENOTDIR, errno.ESRCH):
+            return None
+        raise
+    try:
+        return _read_regular_fd(fd, label, context)
+    finally:
+        os.close(fd)
+
+
+def _parse_process_stat(text: str, *, pid: int) -> _ProcessRecord:
+    """Parse a ``/proc/<pid>/stat`` line into a :class:`_ProcessRecord`.
+
+    The ``comm`` field is delimited by the **last** ``)`` (finding M9), so names
+    with spaces, ``(`` or ``)`` keep every following field at its documented
+    index. The leading pid must match the directory the file was read from; a
+    mismatch, an empty name, a shifted state column or a non-numeric numeric
+    field is ``E_PARSE_FAILED``.
+    """
+    open_paren = text.find("(")
+    close_paren = text.rfind(")")
+    if open_paren < 0 or close_paren <= open_paren:
+        raise ExecutionError(
+            ErrorCode.E_PARSE_FAILED, reason="invalid_process_stat", detail=str(pid)
+        )
+    if _nonnegative_int(text[:open_paren].strip()) != pid:
+        raise ExecutionError(
+            ErrorCode.E_PARSE_FAILED,
+            reason="process_stat_pid_mismatch",
+            detail=str(pid),
+        )
+    comm = text[open_paren + 1 : close_paren]
+    if not comm or "\x00" in comm:
+        raise ExecutionError(
+            ErrorCode.E_PARSE_FAILED, reason="invalid_process_stat", detail=str(pid)
+        )
+    tokens = text[close_paren + 1 :].split()
+    if len(tokens) < _STAT_FIELDS_REQUIRED:
+        raise ExecutionError(
+            ErrorCode.E_PARSE_FAILED, reason="truncated_process_stat", detail=str(pid)
+        )
+    state = tokens[0]
+    if len(state) != 1:
+        raise ExecutionError(
+            ErrorCode.E_PARSE_FAILED, reason="invalid_process_stat", detail=str(pid)
+        )
+    ppid = _stat_int(tokens, 1, pid=pid)
+    utime = _stat_int(tokens, 11, pid=pid)
+    stime = _stat_int(tokens, 12, pid=pid)
+    threads = _stat_int(tokens, 17, pid=pid)
+    vsize = _stat_int(tokens, 20, pid=pid)
+    rss_pages = _stat_int(tokens, 21, pid=pid)
+    return _ProcessRecord(
+        pid=pid,
+        comm=comm,
+        state=state,
+        ppid=ppid,
+        cpu_seconds=round((utime + stime) / _clock_ticks(), 2),
+        rss_bytes=rss_pages * _page_bytes(),
+        vsize_bytes=vsize,
+        threads=threads,
+    )
+
+
+def _stat_int(tokens: list[str], index: int, *, pid: int) -> int:
+    """Return the non-negative integer at ``index``, or ``E_PARSE_FAILED``."""
+    value = _nonnegative_int(tokens[index])
+    if value is None:
+        raise ExecutionError(
+            ErrorCode.E_PARSE_FAILED, reason="invalid_process_stat", detail=str(pid)
+        )
+    return value
+
+
+def _resolve_process_owner(uid: int, gid: int) -> tuple[str | None, str | None]:
+    """Resolve a process owner's ids, returning ``None`` when NSS cannot.
+
+    Only called when ``resolve_names`` is true (T15). A missing entry or an NSS
+    backend failure is not fatal: the numeric ids stay in the pid directory's
+    ``lstat`` and are always available to a caller that wants them.
+    """
+    try:
+        user = pwd.getpwuid(uid).pw_name
+    except (KeyError, OSError):
+        user = None
+    try:
+        group = grp.getgrgid(gid).gr_name
+    except (KeyError, OSError):
+        group = None
+    return user, group
+
+
 def _nonnegative_int(token: str) -> int | None:
     """Parse an ASCII digit string, or return ``None`` for anything else."""
     if not token.isascii() or not token.isdigit():
@@ -465,6 +810,87 @@ def _percent(part: int, whole: int) -> float:
 # ---------------------------------------------------------------------------
 # Argument handling
 # ---------------------------------------------------------------------------
+
+
+def _enum_argument(
+    arguments: Mapping[str, object],
+    name: str,
+    fallback: str,
+    allowed: tuple[str, ...],
+) -> str:
+    """Return a closed-set string argument, or ``fallback`` when absent."""
+    value = arguments.get(name)
+    if value is None:
+        return fallback
+    if not isinstance(value, str) or value not in allowed:
+        raise ExecutionError(
+            ErrorCode.E_INVALID_ARGUMENT, reason="argument_not_in_enum", detail=name
+        )
+    return value
+
+
+def _bool_argument(arguments: Mapping[str, object], name: str, fallback: bool) -> bool:
+    """Return a boolean argument, or ``fallback`` when absent."""
+    value = arguments.get(name)
+    if value is None:
+        return fallback
+    if not isinstance(value, bool):
+        raise ExecutionError(
+            ErrorCode.E_INVALID_ARGUMENT, reason="argument_not_a_bool", detail=name
+        )
+    return value
+
+
+def _bounded_int_argument(
+    arguments: Mapping[str, object],
+    name: str,
+    fallback: int,
+    *,
+    minimum: int,
+    maximum: int,
+) -> int:
+    """Return an integer argument inside ``[minimum, maximum]``, or ``fallback``."""
+    value = arguments.get(name)
+    if value is None:
+        return fallback
+    if isinstance(value, bool) or not isinstance(value, int) or not minimum <= value <= maximum:
+        raise ExecutionError(
+            ErrorCode.E_INVALID_ARGUMENT,
+            reason="argument_out_of_range",
+            detail=name,
+        )
+    return value
+
+
+def _fields_argument(arguments: Mapping[str, object]) -> frozenset[str]:
+    """Return the requested process-field subset (all fields when absent).
+
+    The catalog expresses the closed subset as ``items.enum``; this guard makes
+    a directly invoked handler enforce the same rule: a non-list, an empty
+    list, an unknown or non-string name, and a duplicate are
+    ``E_INVALID_ARGUMENT``. Output order is canonical regardless of input order.
+    """
+    value = arguments.get("fields")
+    if value is None:
+        return frozenset(PROCESS_FIELDS)
+    if not isinstance(value, list) or not value:
+        raise ExecutionError(ErrorCode.E_INVALID_ARGUMENT, reason="invalid_fields", detail="fields")
+    selected: set[str] = set()
+    for name in value:
+        if not isinstance(name, str) or name not in PROCESS_FIELDS:
+            raise ExecutionError(
+                ErrorCode.E_INVALID_ARGUMENT,
+                reason="invalid_process_field",
+                detail="fields",
+            )
+        if name in selected:
+            raise ExecutionError(
+                ErrorCode.E_INVALID_ARGUMENT,
+                reason="duplicate_process_field",
+                detail="fields",
+            )
+        selected.add(name)
+    return frozenset(selected)
 
 
 def _path_argument(context: DispatchContext) -> str:
@@ -530,6 +956,27 @@ def _positive_limit(limits: Mapping[str, int], key: str, fallback: int) -> int:
     return fallback
 
 
+def _clock_ticks() -> int:
+    """Return ``SC_CLK_TCK``, the jiffies-per-second unit of ``stat``."""
+    return _sysconf("SC_CLK_TCK", _FALLBACK_CLK_TCK)
+
+
+def _page_bytes() -> int:
+    """Return ``SC_PAGE_SIZE``, the unit of the ``rss`` stat field."""
+    return _sysconf("SC_PAGE_SIZE", _FALLBACK_PAGE_BYTES)
+
+
+def _sysconf(name: str, fallback: int) -> int:
+    """Return a positive ``os.sysconf`` value, or ``fallback`` when unavailable."""
+    try:
+        value = os.sysconf(name)
+    except (OSError, ValueError):
+        return fallback
+    if not isinstance(value, int) or isinstance(value, bool) or value <= 0:
+        return fallback
+    return value
+
+
 def _encoded_size(payload: Mapping[str, object], *, max_output_bytes: int) -> int:
     """Return the encoded payload size, or raise ``E_TOO_LARGE`` above the cap.
 
@@ -555,4 +1002,5 @@ HANDLERS: Final[Mapping[str, Handler]] = {
     DISK_USAGE_HANDLER_ID: disk_usage,
     MEMORY_USAGE_HANDLER_ID: memory_usage,
     LOAD_AVERAGE_HANDLER_ID: load_average,
+    LIST_PROCESSES_HANDLER_ID: list_processes,
 }
