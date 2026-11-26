@@ -1,0 +1,535 @@
+"""argv-backed git history inspection: ``git_log`` (v1.1 plan §4.1, §6, §7.1).
+
+Git is safe to *read* with, but a repository can be made to run programs through
+configuration (``pager``, ``diff.external``, ``diff.<driver>.textconv``,
+``core.fsmonitor``, ``include.path`` chains, credential helpers). Every one of
+those doors is closed by a fixed argv token or a fixed environment value, not by
+trust (v1.1 plan §7.1):
+
+* ``--no-pager`` and ``GIT_PAGER=cat`` keep a pager from being executed;
+* ``-c core.fsmonitor=false`` disables the fsmonitor hook;
+* ``GIT_CONFIG_GLOBAL=/dev/null``, ``GIT_CONFIG_NOSYSTEM=1`` and
+  ``GIT_ATTR_NOSYSTEM=1`` remove global/system configuration and attributes;
+* ``--no-optional-locks`` and ``GIT_OPTIONAL_LOCKS=0`` stop git from refreshing
+  the index (a write) behind our back;
+* ``GIT_TERMINAL_PROMPT=0`` and ``stdin=devnull`` make a credential prompt
+  impossible, and ``HOME`` is deliberately absent so no user configuration is
+  consulted;
+* ``--no-color`` and ``TERM=dumb`` with ``LC_ALL=C`` keep the output
+  deterministic.
+
+The child environment is **exactly** :data:`GIT_ENV` (plan §3.4/D15: an argv
+tool's ``exec.env`` *is* the child environment, there is no policy-level
+``child_env`` merge), so the list is exhaustive and is repeated verbatim in the
+catalog entry.
+
+Two properties make the template *closed* rather than merely read-only:
+
+* **No caller value is an argv slot.** ``exec.cwd_slot`` takes the repository
+  from the validated ``repo_path`` parameter, so no caller string is ever
+  parsed as an option (v1.1 plan §3.1, D5). The old ``-C {repo_path}`` shape
+  would have needed an exemption from the ``--`` terminator rule.
+* **The appended argv is fixed-shape.** :func:`render_git_log_argv` appends
+  only a module-level token with *our* rendering of a validated integer
+  (``--max-count=<n>``) plus one already-validated revision as a single
+  positional element. A renderer that could emit an option token derived from
+  a caller string is not expressible here.
+
+Before spawning, :class:`GitLogRunner` re-checks that the catalog entry still
+carries the plan's exact base template, binary, environment and ``cwd_slot``; a
+rewritten template is ``E_INTERNAL`` wiring error and the child never starts.
+
+Field and record separators
+---------------------------
+
+The plan (§4.1) writes the format as ``%H%x00%an%x00%ae%x00%aI%x00%s``, but the
+v2 post-processor (v2 plan §7.1 step 8) strips *every* C0/C1 control character
+except tab and newline from child output before a tool runner sees it, and this
+plan's §5 freezes that reader ("no change to … the argv reader"). A NUL field
+separator would therefore be destroyed between the child and
+:func:`parse_git_log`: every record would arrive as a single field, be dropped
+and be counted as a parse error. The plan's *shape* is kept exactly — one fixed
+line per commit, five fixed fields, a wrong field count counted rather than
+guessed at — and the separator is rendered as a tab (``%x09``), the one C0
+control the post-processor preserves besides the newline that separates
+records.
+
+A tab inside an author name or a subject is the only way a record can gain a
+field; that record is then dropped and counted in ``meta.errors`` instead of
+being parsed misaligned. Git's author and committer lines cannot contain a
+newline and ``%s`` is by definition the first line of the message, so the line
+grouping itself is exact.
+
+Provenance: the capability was selected after a read-only review of OpenJarvis
+1.0.5.dev257+g556ddf3 (Apache-2.0); v1.1 plan §9 records what was taken and what
+was rejected. Nothing is copied from that project: this module is written
+against the plan's own template and policy.
+"""
+
+from __future__ import annotations
+
+import os
+from collections.abc import Mapping, Sequence
+from dataclasses import replace
+from types import MappingProxyType
+from typing import Any, Final
+
+from read_tools.catalog import CatalogTool
+from read_tools.envelope import ErrorCode, code_for_os_error
+from read_tools.executor import (
+    BoundedCommandRunner,
+    CommandRunner,
+    DispatchContext,
+    ExecutionError,
+    HandlerResult,
+)
+from read_tools.validate import ValidationError, validate_git_revision
+
+__all__ = [
+    "GIT_BINARY",
+    "GIT_CWD_SLOT",
+    "GIT_ENV",
+    "GIT_GLOBAL_ARGV",
+    "GIT_LOG_BASE_ARGV",
+    "GIT_LOG_COMMIT_FIELDS",
+    "GIT_LOG_DEFAULT_COUNT",
+    "GIT_LOG_FORMAT",
+    "GIT_LOG_LIMITS",
+    "GIT_LOG_MAX_COUNT",
+    "GIT_LOG_MAX_COUNT_TOKEN",
+    "GIT_LOG_RECORD_SEPARATOR",
+    "GIT_LOG_RETURNS",
+    "GIT_LOG_STDIN",
+    "GIT_LOG_TOOL",
+    "GIT_LOG_TOOL_NAME",
+    "GIT_STDIN",
+    "GitLogRunner",
+    "parse_git_log",
+    "render_git_log_argv",
+    "require_git_log_tool",
+]
+
+#: Catalog tool name; the executor looks tools up by exact match (plan §7.1).
+GIT_LOG_TOOL_NAME: Final = "git_log"
+
+#: The only allowlisted git executable (v1.1 plan §2.3, D12).
+GIT_BINARY: Final = "git"
+
+#: Options every git tool carries *before* its subcommand (plan §4.1).
+GIT_GLOBAL_ARGV: Final[tuple[str, ...]] = (
+    "--no-pager",
+    "--no-optional-locks",
+    "-c",
+    "core.fsmonitor=false",
+)
+
+#: Separator between the fields of one record: a tab, because the executor's
+#: post-processor strips NUL (see the module docstring) and preserves tab.
+GIT_LOG_RECORD_SEPARATOR: Final = "\t"
+
+#: The fixed, caller-independent output format: five tab-separated fields.
+GIT_LOG_FORMAT: Final = "--format=%H%x09%an%x09%ae%x09%aI%x09%s"
+
+#: Record field names in format order; the parser emits exactly these keys.
+GIT_LOG_COMMIT_FIELDS: Final[tuple[str, ...]] = (
+    "sha",
+    "author",
+    "email",
+    "date",
+    "subject",
+)
+
+#: The complete base template of plan §4.1, in order. Arguments only: the
+#: program is supplied by ``exec.binary`` through ``Popen(executable=...)``,
+#: the same convention ``service_status`` uses for ``systemctl`` (§18 F2).
+GIT_LOG_BASE_ARGV: Final[tuple[str, ...]] = (
+    *GIT_GLOBAL_ARGV,
+    "log",
+    "--no-decorate",
+    "--no-color",
+    GIT_LOG_FORMAT,
+)
+
+#: Fixed token the renderer prefixes with our rendering of a validated integer.
+GIT_LOG_MAX_COUNT_TOKEN: Final = "--max-count="
+
+#: ``count`` bounds (v1.1 plan §4.1).
+GIT_LOG_DEFAULT_COUNT: Final = 25
+GIT_LOG_MAX_COUNT: Final = 200
+
+#: The parameter whose validated value becomes the child working directory.
+GIT_CWD_SLOT: Final = "repo_path"
+
+#: ``stdin`` is a devnull handle; the child can never consume a pipe.
+GIT_STDIN: Final = "devnull"
+
+#: Alias kept explicit for the log entry and its tests.
+GIT_LOG_STDIN: Final = GIT_STDIN
+
+#: The complete child environment of plan §7.1, in documentation order. It is
+#: exhaustive: a variable omitted here is genuinely absent from the child.
+GIT_ENV: Final[Mapping[str, str]] = MappingProxyType(
+    {
+        "PATH": "/usr/bin:/usr/sbin",
+        "LC_ALL": "C",
+        "GIT_CONFIG_GLOBAL": "/dev/null",
+        "GIT_CONFIG_NOSYSTEM": "1",
+        "GIT_ATTR_NOSYSTEM": "1",
+        "GIT_OPTIONAL_LOCKS": "0",
+        "GIT_TERMINAL_PROMPT": "0",
+        "GIT_PAGER": "cat",
+        "TERM": "dumb",
+    }
+)
+
+#: Per-tool limits may only lower ``limits_defaults`` (v1.1 plan §4.1).
+GIT_LOG_LIMITS: Final[Mapping[str, int]] = MappingProxyType(
+    {"max_output_bytes": 262144, "timeout_seconds": 10}
+)
+
+#: One commit record. All five fields are strings, never ``null``: the fixed
+#: format always prints them, possibly empty (an empty subject is legal).
+GIT_LOG_COMMIT_SCHEMA: Final[Mapping[str, Any]] = {
+    "type": "object",
+    "required": list(GIT_LOG_COMMIT_FIELDS),
+    "additionalProperties": False,
+    "properties": {
+        "sha": {"type": "string", "description": "Full hex object name (%H)."},
+        "author": {"type": "string", "description": "Author name (%an)."},
+        "email": {"type": "string", "description": "Author email (%ae)."},
+        "date": {"type": "string", "description": "Author date, strict ISO 8601 (%aI)."},
+        "subject": {"type": "string", "description": "First line of the message (%s)."},
+    },
+}
+
+#: Declared ``returns`` schema for the catalog entry.
+GIT_LOG_RETURNS: Final[Mapping[str, Any]] = {
+    "type": "object",
+    "description": "Recent commits of one repository, newest first.",
+    "required": ["repo_path", "revision", "count", "commits", "truncated"],
+    "additionalProperties": False,
+    "properties": {
+        "repo_path": {
+            "type": "string",
+            "description": "Validated repository working tree the child ran in.",
+        },
+        "revision": {
+            "type": "string",
+            "description": "Validated revision the listing started from.",
+        },
+        "count": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "Number of records in commits.",
+        },
+        "commits": {
+            "type": "array",
+            "items": GIT_LOG_COMMIT_SCHEMA,
+            "description": "Commit records, newest first.",
+        },
+        "truncated": {
+            "type": "boolean",
+            "description": "True when the output cap stopped the listing.",
+        },
+    },
+}
+
+#: The catalog entry of plan §4.1. Keeping the canonical entry here means the
+#: template, environment, parameters and limits have exactly one definition.
+GIT_LOG_TOOL: Final[Mapping[str, Any]] = {
+    "name": GIT_LOG_TOOL_NAME,
+    "title": "Git commit history",
+    "category": "vcs",
+    "read_only": True,
+    "description": (
+        "Lists recent commits of a local git repository with one fixed read-only "
+        "git log command. Never stages, commits, checks out, fetches, or runs a "
+        "hook, pager, or external diff program."
+    ),
+    "exec": {
+        "kind": "argv",
+        "binary": GIT_BINARY,
+        "argv": list(GIT_LOG_BASE_ARGV),
+        "cwd_slot": GIT_CWD_SLOT,
+        "env": dict(GIT_ENV),
+        "stdin": GIT_LOG_STDIN,
+    },
+    "parameters": {
+        "type": "object",
+        "additionalProperties": False,
+        "required": ["repo_path"],
+        "properties": {
+            "repo_path": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 4096,
+                "x-validator": "sandboxed-path",
+                "description": "Repository working tree to inspect. Must not start with '-'.",
+            },
+            "revision": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 128,
+                "default": "HEAD",
+                "x-validator": "git-revision",
+                "description": "Revision to start from, e.g. HEAD, HEAD~3, a branch or tag.",
+            },
+            "count": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": GIT_LOG_MAX_COUNT,
+                "default": GIT_LOG_DEFAULT_COUNT,
+                "x-validator": "bounded-int",
+                "description": "Maximum number of commits to return (1-200).",
+            },
+        },
+    },
+    "returns": dict(GIT_LOG_RETURNS),
+    "limits": dict(GIT_LOG_LIMITS),
+}
+
+
+def parse_git_log(stdout: str) -> tuple[list[dict[str, str]], int]:
+    """Parse tab-separated ``git log`` output into records and an error count.
+
+    Each line is one commit whose :data:`GIT_LOG_COMMIT_FIELDS` are separated by
+    a tab; a record whose field count is not exactly five is dropped and counted
+    in the second return value, so an unexpected child output shape shows up in
+    ``meta.errors`` instead of becoming a guessed-at commit. Blank lines are
+    ignored, and an empty document yields an empty list.
+
+    The rendered format puts a newline between records and none inside a field
+    (``%s`` is the one-line subject), so splitting on ``\\n`` is exact. The
+    split deliberately does not use ``str.splitlines``: that would also split a
+    field containing ``\\r``.
+    """
+    if not isinstance(stdout, str):
+        raise TypeError("stdout must be a string")
+    commits: list[dict[str, str]] = []
+    errors = 0
+    for line in stdout.split("\n"):
+        if not line:
+            continue
+        fields = line.split(GIT_LOG_RECORD_SEPARATOR)
+        if len(fields) != len(GIT_LOG_COMMIT_FIELDS):
+            errors += 1
+            continue
+        commits.append(dict(zip(GIT_LOG_COMMIT_FIELDS, fields, strict=True)))
+    return commits, errors
+
+
+def render_git_log_argv(
+    base: Sequence[str],
+    *,
+    count: int,
+    revision: str,
+) -> tuple[str, ...]:
+    """Return ``base`` plus the two fixed-shape appends of plan §4.1.
+
+    ``count`` is rendered by *our* code from a validated integer, and
+    ``revision`` is appended as one positional element. Both appends are
+    re-checked here so the renderer cannot be used as a general-purpose
+    argument injector: a base that is not the plan's template, a count outside
+    1…200, an empty revision, or a revision that begins with ``-`` is refused
+    before anything reaches the child.
+    """
+    if tuple(base) != GIT_LOG_BASE_ARGV:
+        raise ExecutionError(ErrorCode.E_INTERNAL, reason="argv_template_mismatch")
+    if isinstance(count, bool) or not isinstance(count, int) or not 1 <= count <= GIT_LOG_MAX_COUNT:
+        raise ExecutionError(
+            ErrorCode.E_INVALID_ARGUMENT,
+            reason="integer_out_of_range",
+            detail="count",
+        )
+    return (
+        *GIT_LOG_BASE_ARGV,
+        f"{GIT_LOG_MAX_COUNT_TOKEN}{count}",
+        _checked_revision(revision),
+    )
+
+
+def require_git_log_tool(tool: CatalogTool) -> None:
+    """Refuse a tool that no longer carries the plan's fixed read-only template.
+
+    The loader and linter already enforce this shape; re-checking here means a
+    catalog object mutated *after* load still cannot make this runner execute a
+    different program, a different subcommand, or run the child in a directory
+    the caller chose outside ``repo_path`` (v1.1 plan §6, D5).
+    """
+    if tool.name != GIT_LOG_TOOL_NAME:
+        raise ExecutionError(
+            ErrorCode.E_INTERNAL,
+            reason="git_log_tool_name_mismatch",
+            detail=tool.name,
+        )
+    if tool.exec_kind != "argv":
+        raise ExecutionError(
+            ErrorCode.E_INTERNAL,
+            reason="git_log_not_argv",
+            detail=tool.exec_kind,
+        )
+    if tool.binary != GIT_BINARY:
+        raise ExecutionError(ErrorCode.E_INTERNAL, reason="git_binary_mismatch")
+    if tuple(tool.argv) != GIT_LOG_BASE_ARGV:
+        raise ExecutionError(ErrorCode.E_INTERNAL, reason="git_argv_mismatch")
+    if tool.cwd_slot != GIT_CWD_SLOT:
+        raise ExecutionError(ErrorCode.E_INTERNAL, reason="git_cwd_slot_mismatch")
+    if dict(tool.env) != dict(GIT_ENV):
+        raise ExecutionError(ErrorCode.E_INTERNAL, reason="git_env_mismatch")
+
+
+class GitLogRunner:
+    """``CommandRunner`` for ``git_log``: render, spawn once, parse the log.
+
+    The default delegate is :class:`~read_tools.executor.BoundedCommandRunner`,
+    which enforces ``shell=False``, ``stdin=DEVNULL``, the ``cwd_slot``
+    directory, the explicit environment, incremental output caps and the
+    wall-clock timeout. A host may inject another runner — a test double, or a
+    shared runner configured for the whole catalog.
+
+    Semantics kept outside the generic runner:
+
+    * the base template, binary, environment and ``cwd_slot`` are re-checked
+      before spawning (a mutated catalog is ``E_INTERNAL``);
+    * ``repo_path/.git`` must exist (directory or worktree *file*); otherwise
+      the call is ``E_NOT_FOUND`` ``reason: not_a_repository`` and git never
+      discovers an enclosing repository above the validated path;
+    * the two appends are produced by :func:`render_git_log_argv` only;
+    * the raw ``{"stdout", "stderr"}`` result becomes the declared payload.
+    """
+
+    __slots__ = ("_delegate",)
+
+    def __init__(self, delegate: CommandRunner | None = None) -> None:
+        """Bind the runner used for the child process."""
+        if delegate is not None and not callable(getattr(delegate, "run", None)):
+            raise TypeError("delegate must provide a callable run()")
+        self._delegate = delegate if delegate is not None else BoundedCommandRunner()
+
+    def run(self, tool: CatalogTool, context: DispatchContext) -> HandlerResult:
+        """Execute one fixed ``git log`` and return the parsed commit list."""
+        require_git_log_tool(tool)
+        repo_path = _repo_path_argument(context.arguments)
+        _require_repository(repo_path)
+        count = _count_argument(context.arguments)
+        revision = _revision_argument(context.arguments)
+
+        rendered = replace(
+            tool,
+            argv=render_git_log_argv(tool.argv, count=count, revision=revision),
+            # Re-install the fixed spawn fields from module constants so a
+            # mutated catalog object cannot change what the child sees.
+            env=dict(GIT_ENV),
+            cwd_slot=GIT_CWD_SLOT,
+            stdin=GIT_STDIN,
+        )
+        raw = self._delegate.run(rendered, context)
+        result = _as_handler_result(raw)
+        data = result.data
+        if not isinstance(data, Mapping):
+            raise ExecutionError(ErrorCode.E_INTERNAL, reason="argv_result_not_mapping")
+        stdout = data.get("stdout")
+        if not isinstance(stdout, str):
+            raise ExecutionError(ErrorCode.E_INTERNAL, reason="argv_stdout_not_string")
+
+        commits, parse_errors = parse_git_log(stdout)
+        payload: dict[str, object] = {
+            "repo_path": repo_path,
+            "revision": revision,
+            "count": len(commits),
+            "commits": commits,
+            "truncated": result.truncated,
+        }
+        return HandlerResult(
+            data=payload,
+            truncated=result.truncated,
+            skipped=result.skipped,
+            errors=result.errors + parse_errors,
+            bytes_out=result.bytes_out,
+            exit_code=result.exit_code,
+        )
+
+
+def _repo_path_argument(arguments: Mapping[str, Any]) -> str:
+    """Return the validated ``repo_path`` the dispatch pipeline handed us."""
+    value = arguments.get(GIT_CWD_SLOT)
+    if not isinstance(value, str) or not value:
+        raise ExecutionError(
+            ErrorCode.E_INVALID_ARGUMENT,
+            reason="argument_not_string",
+            detail=GIT_CWD_SLOT,
+        )
+    return value
+
+
+def _require_repository(repo_path: str) -> None:
+    """Refuse a working tree without a ``.git`` entry (plan §7.1).
+
+    ``lstat`` is enough: a normal repository has a directory there and a linked
+    worktree has a file. No component is followed, so a path that passed the
+    policy cannot be swapped for a symlink between validation and this check.
+    """
+    git_entry = os.path.join(repo_path, ".git")
+    try:
+        os.lstat(git_entry)
+    except OSError as exc:
+        raise ExecutionError(
+            code_for_os_error(exc),
+            reason="not_a_repository",
+            detail=GIT_CWD_SLOT,
+        ) from exc
+
+
+def _count_argument(arguments: Mapping[str, Any]) -> int:
+    """Return the caller's ``count`` within the plan's 1…200 bounds."""
+    value = arguments.get("count")
+    if value is None:
+        return GIT_LOG_DEFAULT_COUNT
+    if isinstance(value, bool) or not isinstance(value, int) or not 1 <= value <= GIT_LOG_MAX_COUNT:
+        raise ExecutionError(
+            ErrorCode.E_INVALID_ARGUMENT,
+            reason="integer_out_of_range",
+            detail="count",
+        )
+    return value
+
+
+def _revision_argument(arguments: Mapping[str, Any]) -> str:
+    """Return the validated revision, or ``HEAD`` when it was not supplied."""
+    value = arguments.get("revision")
+    if value is None:
+        return "HEAD"
+    return _checked_revision(value)
+
+
+def _checked_revision(value: object) -> str:
+    """Re-run the ``git-revision`` validator on a value about to be appended.
+
+    The dispatch pipeline already validated ``revision``; this is defence in
+    depth for a context mutated after validation. It is also what makes a
+    leading ``-`` (and every control character, whitespace, ``..`` and ``:``)
+    impossible here rather than merely unlikely.
+    """
+    if not isinstance(value, str) or not value:
+        raise ExecutionError(
+            ErrorCode.E_INVALID_ARGUMENT,
+            reason="revision_missing",
+            detail="revision",
+        )
+    try:
+        return validate_git_revision(value)
+    except ValidationError as exc:
+        raise ExecutionError(
+            ErrorCode.E_INVALID_ARGUMENT,
+            reason="revision_invalid",
+            detail="revision",
+        ) from exc
+
+
+def _as_handler_result(raw: HandlerResult | Mapping[str, Any]) -> HandlerResult:
+    """Normalise a delegate's raw mapping into a :class:`HandlerResult`."""
+    if isinstance(raw, HandlerResult):
+        return raw
+    if isinstance(raw, Mapping):
+        return HandlerResult(data=raw)
+    raise ExecutionError(ErrorCode.E_INTERNAL, reason="argv_result_not_mapping")

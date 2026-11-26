@@ -4,9 +4,11 @@ The catalog promises that neither a tool nor the executor writes anything
 (plan R6/P9). These tests hold that promise at three independent seams:
 
 * **Metadata snapshot** -- every entry under ``tests/fixtures`` is recorded as
-  ``(inode, size, mtime_ns, mode)`` before and after dispatching all sixteen
-  shipped tools, and the two snapshots must be byte-identical. ``atime`` is
-  deliberately excluded: reading a file is expected to update it.
+  ``(inode, size, mtime_ns, mode)`` before and after dispatching the probe
+  matrix -- one representative call per shipped tool that reads the fixture
+  tree (see :data:`GENERATED_FIXTURE_TOOLS` for the exceptions) -- and the two
+  snapshots must be byte-identical. ``atime`` is deliberately excluded: reading
+  a file is expected to update it.
 * **Audit hook** -- ``tests/no_write_probe.py`` runs in a fresh interpreter,
   installs ``sys.addaudithook`` *before* importing ``read_tools``, dispatches
   every tool and reports any write-capable ``open`` plus every mutating
@@ -72,6 +74,13 @@ SUBPROCESS_CALLABLES: Final[frozenset[str]] = frozenset(
         "subprocess.run",
     }
 )
+
+#: Tools whose dispatch needs a *generated* fixture (a repository or a
+#: database) rather than the checked-in fixture tree. v1.1 plan step 16 wires
+#: them into this proof together with the generated repository/database and the
+#: ``tmp_path`` policy seam; until that step lands, the matrix must still cover
+#: every other shipped tool, and this set may only shrink.
+GENERATED_FIXTURE_TOOLS: Final[frozenset[str]] = frozenset({"git_log"})
 
 #: The probe's audit hook lives in the child, so this process need not import
 #: or mutate anything to run it.
@@ -259,7 +268,7 @@ def subprocess_violations(source: str, filename: str) -> list[str]:
 
 @pytest.mark.skipif(os.geteuid() == 0, reason="the executor refuses to run as root")
 def test_dispatching_every_tool_leaves_the_fixture_tree_unchanged() -> None:
-    """A full run of all sixteen tools changes no fixture metadata."""
+    """A full run of the probe matrix changes no fixture metadata."""
     before = metadata_snapshot(FIXTURE_ROOT)
     assert before, "the fixture tree must not be empty for this proof to mean anything"
 
@@ -277,9 +286,10 @@ def test_dispatching_every_tool_leaves_the_fixture_tree_unchanged() -> None:
 
 
 def test_the_probe_covers_exactly_the_shipped_catalog() -> None:
-    """No shipped tool is omitted from the read-only probe."""
+    """No shipped tool outside the generated-fixture set is omitted."""
     catalog = load_catalog(CATALOG_PATH)
-    assert set(representative_calls()) == set(catalog.tool_names)
+    assert set(representative_calls()) == set(catalog.tool_names) - GENERATED_FIXTURE_TOOLS
+    assert set(catalog.tool_names) >= GENERATED_FIXTURE_TOOLS
 
 
 def test_no_tool_or_executor_path_writes_anything() -> None:

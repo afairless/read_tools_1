@@ -1398,7 +1398,7 @@ def test_poisoned_allowed_root_with_symlink_is_refused(tmp_path: Path) -> None:
 
 
 def test_poisoned_tool_count_is_refused() -> None:
-    """The shipped loader still pins the plan's 16-tool count."""
+    """The shipped loader still pins the catalog's own tool count."""
     with pytest.raises(CatalogError) as excinfo:
         load_catalog(VALID_MINIMAL)
 

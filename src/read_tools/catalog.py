@@ -72,9 +72,11 @@ SUPPORTED_SCHEMA_VERSION: Final = "1.1.0"
 SUPPORTED_MAJOR: Final = 1
 SUPPORTED_MINOR: Final = 1
 
-#: v1 ships exactly the 16 tools enumerated in plan section 6. Kept local so
+#: The shipped catalog holds exactly the tools enumerated in the plans: the
+#: sixteen v1 tools (v2 plan section 6) plus the v1.1 additions committed so
+#: far, one step at a time (v1.1 plan section 11, TODO Notes). Kept local so
 #: this module does not import the linter just for a constant.
-EXPECTED_TOOL_COUNT: Final = 16
+EXPECTED_TOOL_COUNT: Final = 17
 
 #: Placeholder the loader substitutes with the process working directory.
 CWD_PLACEHOLDER: Final = "{cwd}"

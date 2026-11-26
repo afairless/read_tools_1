@@ -76,7 +76,8 @@
       "systemctl",
       "dpkg-query",
       "rpm",
-      "pacman"
+      "pacman",
+      "git"
     ],
     "output_sanitize": {
       "strip_control_chars": true
@@ -1643,6 +1644,144 @@
       },
       "limits": {
         "max_output_bytes": 262144
+      }
+    },
+    {
+      "name": "git_log",
+      "title": "Git commit history",
+      "category": "vcs",
+      "read_only": true,
+      "description": "Lists recent commits of a local git repository with one fixed read-only git log command. Never stages, commits, checks out, fetches, or runs a hook, pager, or external diff program.",
+      "exec": {
+        "kind": "argv",
+        "binary": "git",
+        "argv": [
+          "--no-pager",
+          "--no-optional-locks",
+          "-c",
+          "core.fsmonitor=false",
+          "log",
+          "--no-decorate",
+          "--no-color",
+          "--format=%H%x09%an%x09%ae%x09%aI%x09%s"
+        ],
+        "cwd_slot": "repo_path",
+        "env": {
+          "PATH": "/usr/bin:/usr/sbin",
+          "LC_ALL": "C",
+          "GIT_CONFIG_GLOBAL": "/dev/null",
+          "GIT_CONFIG_NOSYSTEM": "1",
+          "GIT_ATTR_NOSYSTEM": "1",
+          "GIT_OPTIONAL_LOCKS": "0",
+          "GIT_TERMINAL_PROMPT": "0",
+          "GIT_PAGER": "cat",
+          "TERM": "dumb"
+        },
+        "stdin": "devnull"
+      },
+      "parameters": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "repo_path"
+        ],
+        "properties": {
+          "repo_path": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 4096,
+            "x-validator": "sandboxed-path",
+            "description": "Repository working tree to inspect. Must not start with '-'."
+          },
+          "revision": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 128,
+            "default": "HEAD",
+            "x-validator": "git-revision",
+            "description": "Revision to start from, e.g. HEAD, HEAD~3, a branch or tag."
+          },
+          "count": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 200,
+            "default": 25,
+            "x-validator": "bounded-int",
+            "description": "Maximum number of commits to return (1-200)."
+          }
+        }
+      },
+      "returns": {
+        "type": "object",
+        "description": "Recent commits of one repository, newest first.",
+        "required": [
+          "repo_path",
+          "revision",
+          "count",
+          "commits",
+          "truncated"
+        ],
+        "additionalProperties": false,
+        "properties": {
+          "repo_path": {
+            "type": "string",
+            "description": "Validated repository working tree the child ran in."
+          },
+          "revision": {
+            "type": "string",
+            "description": "Validated revision the listing started from."
+          },
+          "count": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "Number of records in commits."
+          },
+          "commits": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "required": [
+                "sha",
+                "author",
+                "email",
+                "date",
+                "subject"
+              ],
+              "additionalProperties": false,
+              "properties": {
+                "sha": {
+                  "type": "string",
+                  "description": "Full hex object name (%H)."
+                },
+                "author": {
+                  "type": "string",
+                  "description": "Author name (%an)."
+                },
+                "email": {
+                  "type": "string",
+                  "description": "Author email (%ae)."
+                },
+                "date": {
+                  "type": "string",
+                  "description": "Author date, strict ISO 8601 (%aI)."
+                },
+                "subject": {
+                  "type": "string",
+                  "description": "First line of the message (%s)."
+                }
+              }
+            },
+            "description": "Commit records, newest first."
+          },
+          "truncated": {
+            "type": "boolean",
+            "description": "True when the output cap stopped the listing."
+          }
+        }
+      },
+      "limits": {
+        "max_output_bytes": 262144,
+        "timeout_seconds": 10
       }
     }
   ]

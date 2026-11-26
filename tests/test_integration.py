@@ -4,9 +4,10 @@ Rows 11-24 test each handler through a one-tool catalog; row 26 assembles the
 shipped document. This suite closes the gap between them and pins three
 properties of the whole catalog:
 
-* **Every tool dispatches.** Each of the sixteen tools of ``tools/tools.json``
-  runs through the real loader, executor, registry and handler/parser wiring
-  with one representative, policy-valid call and returns ``ok: true``.
+* **Every tool dispatches.** Each tool of ``tools/tools.json`` -- the sixteen
+  v1 tools plus the v1.1 families committed so far -- runs through the real
+  loader, executor, registry and handler/parser wiring with one representative,
+  policy-valid call and returns ``ok: true``.
 * **Every payload honours its declared contract.** The suite enables
   ``READ_TOOLS_STRICT_RETURNS=1`` (the mode ``scripts/check.sh`` exports) so the
   executor itself validates handler output against ``returns`` and rejects a
@@ -37,6 +38,7 @@ from typing import Any, Final
 import pytest
 from jsonschema import Draft202012Validator
 
+from read_tools.argv.git import GIT_LOG_TOOL_NAME
 from read_tools.catalog import Catalog, CatalogTool, load_catalog
 from read_tools.cli import CatalogCommandRunner, build_registry
 from read_tools.envelope import Envelope, ErrorCode
@@ -70,6 +72,31 @@ SERVICE_STDOUT: Final = (
     "FragmentPath=/usr/lib/systemd/system/dbus.service\n"
 )
 DPKG_STDOUT: Final = "bash\t5.2\nzlib1g\t1:1.3\n"
+
+#: Recorded ``git log`` output in the fixed five-field format (tab-separated:
+#: the executor's post-processor strips NUL, see ``read_tools.argv.git``).
+GIT_LOG_STDOUT: Final = (
+    "\n".join(
+        "\t".join(fields)
+        for fields in (
+            (
+                "1" * 40,
+                "read-tools",
+                "read-tools@example.invalid",
+                "2023-01-02T00:00:00+00:00",
+                "second",
+            ),
+            (
+                "2" * 40,
+                "read-tools",
+                "read-tools@example.invalid",
+                "2023-01-01T00:00:00+00:00",
+                "first",
+            ),
+        )
+    )
+    + "\n"
+)
 
 #: Synthetic filesystem statistics keep ``disk_usage`` byte-for-byte repeatable.
 STATVFS_RESULT: Final = os.statvfs_result((4096, 4096, 1000, 250, 200, 5000, 4000, 3900, 0, 255))
@@ -110,7 +137,12 @@ def representative_calls() -> dict[str, dict[str, Any]]:
     }
 
 
-TOOL_NAMES: Final[tuple[str, ...]] = tuple(sorted(representative_calls()))
+def git_log_call(repo: Path) -> dict[str, Any]:
+    """Return a representative ``git_log`` call for a generated working tree."""
+    return {"repo_path": str(repo), "revision": "HEAD", "count": 5}
+
+
+TOOL_NAMES: Final[tuple[str, ...]] = tuple(sorted((*representative_calls(), GIT_LOG_TOOL_NAME)))
 
 
 def process_stat_line(pid: int, comm: str) -> str:
@@ -172,7 +204,9 @@ class RecordedCommandRunner:
             stdout = SERVICE_STDOUT
         elif tool.name == "list_installed_packages":
             stdout = DPKG_STDOUT
-        else:  # pragma: no cover - the shipped catalog has exactly two argv tools
+        elif tool.name == GIT_LOG_TOOL_NAME:
+            stdout = GIT_LOG_STDOUT
+        else:  # pragma: no cover - the shipped catalog has exactly three argv tools
             raise AssertionError(f"unexpected argv tool {tool.name!r}")
         return HandlerResult(
             data={"stdout": stdout, "stderr": ""},
@@ -217,8 +251,21 @@ def read_file_tool(catalog: Catalog) -> CatalogTool:
 
 @pytest.fixture(scope="module")
 def catalog() -> Catalog:
-    """Load the shipped sixteen-tool document with a fixed ``{cwd}``."""
+    """Load the shipped document with a fixed ``{cwd}``."""
     return load_catalog(CATALOG_PATH, cwd=str(REPO_ROOT))
+
+
+@pytest.fixture()
+def calls(tmp_path: Path) -> dict[str, dict[str, Any]]:
+    """One representative call per shipped tool, keyed by exact name.
+
+    ``git_log`` needs a working tree, so this fixture creates one in
+    ``tmp_path``: the recorded runner never spawns git, and ``GitLogRunner``
+    only requires a ``.git`` entry next to the validated ``repo_path``.
+    """
+    repo = tmp_path / "repo"
+    (repo / ".git").mkdir(parents=True)
+    return {**representative_calls(), GIT_LOG_TOOL_NAME: git_log_call(repo)}
 
 
 @pytest.fixture()
@@ -248,13 +295,28 @@ def recorded_proc(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
 def executor(
     catalog: Catalog,
     recorded_proc: Path,
+    tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> Executor:
-    """Build the real catalog executor with every volatile source pinned."""
+    """Build the real catalog executor with every volatile source pinned.
+
+    ``git_log`` needs a repository under an allowed root; the fixture's
+    repository lives in ``tmp_path``, so this test executor *adds* that
+    directory to the shipped roots. The file-backed tools keep reading the
+    checked-in fixtures under the loader's ``{cwd}`` root, and the shipped
+    catalog's production roots are unchanged.
+    """
     monkeypatch.setattr(os, "statvfs", lambda _path: STATVFS_RESULT)
     monkeypatch.setattr(os, "getloadavg", lambda: LOAD_AVERAGES)
+    scoped = replace(
+        catalog,
+        policy=replace(
+            catalog.policy,
+            allowed_roots=(*catalog.policy.allowed_roots, str(tmp_path)),
+        ),
+    )
     runner = CatalogCommandRunner(RecordedCommandRunner())
-    return Executor(catalog, build_registry(), command_runner=runner, geteuid=lambda: 1000)
+    return Executor(scoped, build_registry(), command_runner=runner, geteuid=lambda: 1000)
 
 
 # ---------------------------------------------------------------------------
@@ -262,10 +324,13 @@ def executor(
 # ---------------------------------------------------------------------------
 
 
-def test_the_matrix_covers_exactly_the_shipped_catalog(catalog: Catalog) -> None:
+def test_the_matrix_covers_exactly_the_shipped_catalog(
+    catalog: Catalog,
+    calls: dict[str, dict[str, Any]],
+) -> None:
     """The integration matrix names every shipped tool, and nothing else."""
-    assert set(representative_calls()) == set(catalog.tool_names)
-    assert len(TOOL_NAMES) == 16
+    assert set(calls) == set(catalog.tool_names)
+    assert len(TOOL_NAMES) == 17
     for tool in catalog.tools:
         assert tool.read_only is True
         assert tool.returns is not None
@@ -275,13 +340,14 @@ def test_the_matrix_covers_exactly_the_shipped_catalog(catalog: Catalog) -> None
 def test_every_tool_dispatches_and_satisfies_its_returns_contract(
     executor: Executor,
     catalog: Catalog,
+    calls: dict[str, dict[str, Any]],
     name: str,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """All sixteen tools succeed and their payload matches the declared shape."""
+    """Every shipped tool succeeds and its payload matches the declared shape."""
     monkeypatch.setenv(STRICT_RETURNS_ENV, "1")
 
-    envelope = executor.dispatch(name, representative_calls()[name])
+    envelope = executor.dispatch(name, calls[name])
 
     assert envelope.ok is True, envelope.to_dict()
     assert envelope.error is None
@@ -305,10 +371,12 @@ def test_every_tool_dispatches_and_satisfies_its_returns_contract(
 
 
 @pytest.mark.parametrize("name", TOOL_NAMES)
-def test_repeated_dispatch_is_idempotent(executor: Executor, name: str) -> None:
+def test_repeated_dispatch_is_idempotent(
+    executor: Executor,
+    calls: dict[str, dict[str, Any]],
+    name: str,
+) -> None:
     """``f(x) == f(f(x))``: an identical call repeats an identical envelope."""
-    calls = representative_calls()
-
     first = executor.dispatch(name, calls[name])
     second = executor.dispatch(name, calls[name])
 

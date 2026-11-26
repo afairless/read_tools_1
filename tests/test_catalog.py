@@ -8,8 +8,8 @@ source plan's verification requirement for Step 5.
 
 Fixtures live in ``tests/fixtures/catalog/``; the two ``valid_*.json`` files
 declare one tool each, so fixture loads pass ``expected_tool_count=1``. The
-production default of 16 is exercised against the same file to prove the count
-rule is live.
+production default (the sixteen v1 tools plus the v1.1 tools committed so far)
+is exercised against the same file to prove the count rule is live.
 """
 
 from __future__ import annotations
@@ -416,9 +416,9 @@ def test_valid_fixtures_still_load(name: str) -> None:
     assert load_fixture(name).tool_names
 
 
-def test_default_tool_count_is_sixteen() -> None:
-    """The production loader pins the plan's 16-tool catalog."""
-    assert EXPECTED_TOOL_COUNT == 16
+def test_default_tool_count_is_seventeen() -> None:
+    """The production loader pins the shipped catalog size (v1.1 step 7)."""
+    assert EXPECTED_TOOL_COUNT == 17
     with pytest.raises(CatalogError) as excinfo:
         load_catalog(FIXTURE_DIR / "valid_minimal.json")
 

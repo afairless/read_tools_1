@@ -138,18 +138,18 @@ def test_valid_fixture_has_no_violations(name: str) -> None:
     assert lint_catalog(load_json(FIXTURE_DIR / name), expected_tool_count=1) == []
 
 
-def test_default_expected_tool_count_matches_the_plan() -> None:
-    """v1 requires exactly the 16 tools of plan section 6 unless overridden."""
-    assert EXPECTED_TOOL_COUNT == 16
+def test_default_expected_tool_count_matches_the_shipped_catalog() -> None:
+    """The shipped count is enforced unless a caller overrides it."""
+    assert EXPECTED_TOOL_COUNT == 17
 
 
 def test_valid_fixture_is_rejected_at_the_default_tool_count() -> None:
-    """The default count is real: a one-tool document is not a v1 catalog."""
+    """The default count is real: a one-tool document is not the shipped catalog."""
     violations = lint_catalog(load_json(FIXTURE_DIR / "valid_minimal.json"))
     assert [(violation.code, violation.path) for violation in violations] == [
         ("L_TOOL_COUNT_MISMATCH", "$.tools")
     ]
-    assert "expected 16" in violations[0].message
+    assert "expected 17" in violations[0].message
 
 
 @pytest.mark.parametrize(("name", "expected_count", "code", "path"), NEGATIVE_CASES)
@@ -490,12 +490,14 @@ def test_cli_prints_one_json_object_per_violation(
     assert set(payload) == {"code", "path", "message"}
 
 
-def test_cli_default_tool_count_is_sixteen(capsys: pytest.CaptureFixture[str]) -> None:
-    """Without ``--expected-tools`` the CLI enforces the v1 catalog size."""
+def test_cli_default_tool_count_matches_the_shipped_catalog(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Without ``--expected-tools`` the CLI enforces the shipped catalog size."""
     status = main([str(FIXTURE_DIR / "valid_minimal.json")])
     captured = capsys.readouterr()
     assert status == 1
-    assert "expected 16" in captured.out
+    assert "expected 17" in captured.out
 
 
 def test_cli_missing_document_returns_usage_error(

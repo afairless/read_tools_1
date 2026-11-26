@@ -38,6 +38,7 @@ from collections.abc import Callable, Iterable, Mapping, Sequence
 from pathlib import Path
 from typing import Any, Final, TextIO
 
+from read_tools.argv.git import GIT_LOG_TOOL_NAME, GitLogRunner
 from read_tools.argv.packages import (
     PACKAGE_LIST_TOOL_NAME,
     PackageListRunner,
@@ -98,14 +99,16 @@ EXIT_CATALOG_ERROR: Final = 2
 class CatalogCommandRunner:
     """Route argv tools to the runner that understands their output.
 
-    ``service_status`` and ``list_installed_packages`` both execute through the
-    bounded runner but parse different child output. The executor accepts one
-    ``CommandRunner``, so this thin router selects the right parser by the
-    catalog tool's exact name. Any other argv tool falls through to the bounded
-    runner unchanged.
+    ``service_status``, ``list_installed_packages`` and ``git_log`` all execute
+    through the bounded runner but parse different child output. The executor
+    accepts one ``CommandRunner``, so this thin router selects the right parser
+    by the catalog tool's exact name. Any other argv tool falls through to the
+    bounded runner unchanged. The registry of *native* handlers is untouched:
+    the git family is argv-only (v1.1 plan §5), so
+    ``test_native_handler_registry_matches_the_catalog`` keeps counting 14.
     """
 
-    __slots__ = ("_delegate", "_packages", "_service")
+    __slots__ = ("_delegate", "_git_log", "_packages", "_service")
 
     def __init__(
         self,
@@ -122,6 +125,7 @@ class CatalogCommandRunner:
             self._delegate,
             binary_allowlist=binary_allowlist,
         )
+        self._git_log = GitLogRunner(self._delegate)
 
     def run(
         self,
@@ -133,6 +137,8 @@ class CatalogCommandRunner:
             return self._service.run(tool, context)
         if tool.name == PACKAGE_LIST_TOOL_NAME:
             return self._packages.run(tool, context)
+        if tool.name == GIT_LOG_TOOL_NAME:
+            return self._git_log.run(tool, context)
         return self._delegate.run(tool, context)
 
 

@@ -1,18 +1,19 @@
-"""Integration tests for the shipped sixteen-tool catalog (TODO row 26).
+"""Integration tests for the shipped catalog (TODO row 26, extended by row 7).
 
 ``tools/tools.json`` is the deliverable: one versioned document naming every
-read-only capability of plan section 6. These tests are deliberately about the
-*document as shipped*, not about a fixture, so they check the whole assembly at
-once:
+read-only capability of plan section 6 plus the v1.1 additions committed so far
+(v1.1 plan section 11). These tests are deliberately about the *document as
+shipped*, not about a fixture, so they check the whole assembly at once:
 
 * it is schema-valid against ``tools/toolfile.schema.json``;
 * it is linter-clean under every section 5.7 rule;
-* it declares exactly the sixteen tools of section 6, in family order, and
-  every one of them is ``read_only: true``;
+* it declares exactly the expected tools in family order -- the sixteen of plan
+  section 6 followed by the v1.1 families committed so far -- and every one of
+  them is ``read_only: true``;
 * every native handler id resolves through ``read_tools.cli.build_registry``
   and the registry contains nothing the catalog does not name;
-* the two argv entries are byte-identical to the canonical entries their
-  modules publish, so the shipped templates cannot drift from the runners that
+* every argv entry is byte-identical to the canonical entry its module
+  publishes, so the shipped templates cannot drift from the runners that
   re-check them;
 * the allowed roots, child PATH, deny globs and per-tool limits match the
   plan's security-bearing values;
@@ -35,6 +36,7 @@ from typing import Any
 import pytest
 from jsonschema import Draft202012Validator
 
+from read_tools.argv.git import GIT_LOG_TOOL, GIT_LOG_TOOL_NAME
 from read_tools.argv.packages import PACKAGE_LIST_TOOL, PACKAGE_LIST_TOOL_NAME
 from read_tools.argv.services import SERVICE_STATUS_TOOL, SERVICE_STATUS_TOOL_NAME
 from read_tools.catalog import EXPECTED_TOOL_COUNT, Catalog, load_catalog
@@ -70,16 +72,19 @@ EXPECTED_TOOL_NAMES = (
     "memory_usage",
     "load_average",
     "list_processes",
+    # Family 5 -- version control (v1.1 plan section 2.2)
+    GIT_LOG_TOOL_NAME,
 )
 
-#: The only argv tools of section 6, and the binaries they may run.
+#: The only argv tools of the shipped document, and the binaries they may run.
 EXPECTED_ARGV_TOOLS = {
     SERVICE_STATUS_TOOL_NAME: "systemctl",
     PACKAGE_LIST_TOOL_NAME: "dpkg-query",
+    GIT_LOG_TOOL_NAME: "git",
 }
 
-#: Plan section 5.3's allowlist; a bare name, never a path.
-EXPECTED_BINARY_ALLOWLIST = ("systemctl", "dpkg-query", "rpm", "pacman")
+#: Plan section 5.3's allowlist plus the v1.1 git entry; a bare name, never a path.
+EXPECTED_BINARY_ALLOWLIST = ("systemctl", "dpkg-query", "rpm", "pacman", "git")
 
 #: Plan section 5.4's closed limit key set with their default values, plus
 #: the v1.1 plan section 2.4 ``max_document_bytes`` default.
@@ -212,14 +217,14 @@ def test_catalog_loads_through_the_loader(catalog: Catalog) -> None:
 
 
 # ---------------------------------------------------------------------------
-# Exactly the sixteen tools of section 6
+# Exactly the expected tools, in family order
 # ---------------------------------------------------------------------------
 
 
-def test_exactly_sixteen_tools(catalog: Catalog) -> None:
-    """The v1 count is part of the contract, not an accident of the file."""
-    assert EXPECTED_TOOL_COUNT == 16
-    assert len(catalog.tools) == 16
+def test_exactly_the_expected_number_of_tools(catalog: Catalog) -> None:
+    """The count is part of the contract, not an accident of the file."""
+    assert EXPECTED_TOOL_COUNT == 17
+    assert len(catalog.tools) == 17
     assert len(catalog.tool_names) == len(set(catalog.tool_names))
 
 
@@ -254,7 +259,7 @@ def test_path_parameters_use_the_sandboxed_path_validator(
     document: dict[str, Any],
 ) -> None:
     """Every path-shaped parameter is gated by the same named validator."""
-    path_parameters = {"path", "root"}
+    path_parameters = {"path", "root", "repo_path"}
     for raw in tools(document):
         properties = raw["parameters"]["properties"]
         for name, subschema in properties.items():
@@ -306,8 +311,8 @@ def test_handler_ids_are_logical_identifiers(document: dict[str, Any]) -> None:
         assert ":" not in handler
 
 
-def test_only_the_two_argv_tools_are_argv(document: dict[str, Any]) -> None:
-    """The document contains exactly the section 6 argv allowlist."""
+def test_only_the_expected_argv_tools_are_argv(document: dict[str, Any]) -> None:
+    """The document contains exactly the published argv allowlist."""
     argv_tools = {
         raw["name"]: raw["exec"]["binary"]
         for raw in tools(document)
@@ -321,6 +326,7 @@ def test_argv_entries_match_their_canonical_modules(document: dict[str, Any]) ->
     canonical = {
         SERVICE_STATUS_TOOL_NAME: SERVICE_STATUS_TOOL,
         PACKAGE_LIST_TOOL_NAME: PACKAGE_LIST_TOOL,
+        GIT_LOG_TOOL_NAME: GIT_LOG_TOOL,
     }
     for name, expected in canonical.items():
         shipped = tool_named(document, name)
@@ -493,7 +499,7 @@ def test_every_tool_declares_a_valid_returns_contract(document: dict[str, Any]) 
 def test_openai_projection_has_one_function_per_tool(catalog: Catalog) -> None:
     """The model payload names every capability and leaks no exec detail."""
     projected = catalog.to_openai_tools()
-    assert len(projected) == 16
+    assert len(projected) == 17
     assert [entry["function"]["name"] for entry in projected] == list(EXPECTED_TOOL_NAMES)
     for entry in projected:
         assert set(entry) == {"type", "function"}

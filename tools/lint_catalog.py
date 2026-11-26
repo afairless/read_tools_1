@@ -40,7 +40,7 @@ Rule codes (plan section 5.7):
     An ``allowed_roots`` entry is not absolute after ``~``/``{cwd}``
     expansion, is ``/``, or contains a symlink component.
 ``L_TOOL_COUNT_MISMATCH``
-    The catalog does not contain the expected number of tools (16 in v1).
+    The catalog does not contain the expected number of tools (17 shipped).
 ``L_READ_ONLY_FALSE``
     A tool is missing ``read_only`` or declares it false.
 ``L_DUPLICATE_TOOL_NAME``
@@ -65,8 +65,9 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-#: v1 ships exactly the 16 tools enumerated in plan section 6.
-EXPECTED_TOOL_COUNT = 16
+#: The shipped catalog holds exactly the sixteen v1 tools of plan section 6
+#: plus the v1.1 additions committed so far (v1.1 plan section 11).
+EXPECTED_TOOL_COUNT = 17
 
 #: The closed limit key set of plan section 5.4, extended by the v1.1 plan
 #: section 2.4 with ``max_document_bytes``.
@@ -113,7 +114,7 @@ def lint_catalog(
     """Return every non-schema violation in ``document``, in document order.
 
     ``expected_tool_count`` exists so tests and non-v1 catalogs can pin their
-    own tool count; the CLI and ``catalog.py`` use the v1 default of 16.
+    own tool count; the CLI and ``catalog.py`` use the shipped default of 17.
     """
     violations: list[Violation] = []
     tools = _items(document.get("tools"))
@@ -199,7 +200,7 @@ def _lint_tool(
 
 
 def _lint_tool_count(tools: Sequence[object], expected: int) -> list[Violation]:
-    """Require exactly ``expected`` tools (plan section 6, 16 in v1)."""
+    """Require exactly ``expected`` tools (v1 plan section 6 plus v1.1 so far)."""
     if len(tools) == expected:
         return []
     return [
