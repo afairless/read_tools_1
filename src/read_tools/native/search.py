@@ -4,6 +4,23 @@ Row 15 implements ``find_paths`` and the shared directory walker; row 16 adds
 ``search_text`` on the same walker and row 17 adds ``command_available``, each
 extending :data:`HANDLERS`.
 
+``search_text`` walks with the same pruning rules as ``find_paths``, keeps only
+regular files whose basename matches ``files_pattern``, reads each one up to
+``max_input_bytes`` (and 64 MiB across the whole call), and reports every hit
+with its 1-based line and column plus optional surrounding context. Literal
+mode compiles ``re.escape(query)``; regex mode compiles the query as written
+with ``re.IGNORECASE`` unless ``case_sensitive`` is true. A query is never
+placed in argv (plan T3), and an invalid regex is ``E_INVALID_ARGUMENT`` rather
+than a traceback.
+
+Unlike ``find_paths``, an exhausted deadline is not an error for
+``search_text``: the walk, the per-file read loop and the per-line search all
+check the budget, and expiry returns the hits collected so far with
+``truncated: true`` (plan section 6). The catastrophic-backtracking guard is
+pattern length (<= 256 code points) plus those cooperative checks; a single
+``re`` match call cannot be interrupted, so a pathological pattern can still
+run past the deadline (plan section 7.4).
+
 Glob expansion happens **here**, never in a shell or a binary (plan T3). The
 caller's pattern is validated with the project's one pattern grammar
 (:func:`read_tools.policy.validate_pattern`), matched by the pure lexical
@@ -50,8 +67,10 @@ syscall. A ``scandir`` or ``lstat`` on a hung filesystem can block past
 
 from __future__ import annotations
 
+import codecs
 import json
 import os
+import re
 import stat
 from collections import deque
 from collections.abc import Iterator, Mapping
@@ -64,21 +83,34 @@ from read_tools.policy import InvalidPattern, Policy, match, validate_pattern
 from read_tools.registry import Handler
 
 __all__ = [
+    "DEFAULT_CONTEXT_LINES",
+    "DEFAULT_FILES_PATTERN",
     "DEFAULT_MAX_DEPTH",
     "DEFAULT_MAX_ENTRIES",
+    "DEFAULT_MAX_INPUT_BYTES",
+    "DEFAULT_MAX_MATCHES",
     "DEFAULT_MAX_OUTPUT_BYTES",
+    "DEFAULT_MAX_TOTAL_INPUT_BYTES",
     "DEFAULT_MAX_VISITED",
     "FIND_KINDS",
     "FIND_PATHS_HANDLER_ID",
     "HANDLERS",
+    "MAX_CONTEXT_LINES",
+    "MAX_QUERY_PATTERN_LENGTH",
+    "SEARCH_CHUNK_BYTES",
+    "SEARCH_TEXT_HANDLER_ID",
     "WalkEntry",
     "WalkStats",
     "find_paths",
+    "search_text",
     "walk_tree",
 ]
 
 #: Logical handler id of the catalog's ``find_paths`` tool (plan section 5.1).
 FIND_PATHS_HANDLER_ID: Final = "filesystem.find_paths"
+
+#: Logical handler id of the catalog's ``search_text`` tool.
+SEARCH_TEXT_HANDLER_ID: Final = "filesystem.search_text"
 
 #: Plan section 6: the closed ``kind`` enum and its default.
 FIND_KINDS: Final[tuple[str, ...]] = ("file", "dir", "symlink", "any")
@@ -90,10 +122,31 @@ DEFAULT_MAX_ENTRIES: Final = 1000
 DEFAULT_MAX_VISITED: Final = 50000
 DEFAULT_MAX_DEPTH: Final = 8
 DEFAULT_MAX_OUTPUT_BYTES: Final = 262144
+DEFAULT_MAX_INPUT_BYTES: Final = 1048576
+DEFAULT_MAX_MATCHES: Final = 500
+
+#: Plan section 6: ``search_text`` reads at most 1 MiB per file and 64 MiB in
+#: total. The total is a module constant because plan section 5.4's closed limit
+#: vocabulary has no key for it; ``max_input_bytes`` still bounds each file.
+DEFAULT_MAX_TOTAL_INPUT_BYTES: Final = 64 * 1024 * 1024
+
+#: Chunk size for the per-file read loop (plan section 7.4's "between chunks").
+SEARCH_CHUNK_BYTES: Final = 65536
+
+#: ``query-string`` allows up to 1024 code points, but ``search_text`` caps the
+#: pattern at 256 as its catastrophic-backtracking guard (plan section 6).
+MAX_QUERY_PATTERN_LENGTH: Final = 256
+
+#: Plan section 6: ``context_lines`` is bounded at 5 and defaults to none.
+DEFAULT_CONTEXT_LINES: Final = 0
+MAX_CONTEXT_LINES: Final = 5
 
 #: The default ``name_pattern``. A bare ``*`` accepts every basename, so an
 #: omitted pattern narrows nothing and the other parameters still apply.
 DEFAULT_NAME_PATTERN: Final = "*"
+
+#: The default ``files_pattern`` for ``search_text``, with the same meaning.
+DEFAULT_FILES_PATTERN: Final = "*"
 
 #: ``stat.S_IFMT`` values rendered as the plan's closed entry-type vocabulary,
 #: the same words ``list_directory`` emits (plan section 6).
@@ -323,6 +376,302 @@ def find_paths(context: DispatchContext) -> HandlerResult:
     )
 
 
+# ---------------------------------------------------------------------------
+# search_text (row 16)
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True, slots=True)
+class _FileText:
+    """One regular file decoded to lines, plus how much of it was read.
+
+    ``incomplete`` means the input cap or the deadline stopped the read before
+    EOF, so a hit after the cut was never seen. ``deadline_hit`` distinguishes
+    "the whole budget is gone" (stop the call) from "this file was larger than
+    its per-file cap" (keep searching other files).
+    """
+
+    lines: list[str]
+    bytes_read: int
+    incomplete: bool
+    deadline_hit: bool
+
+
+def search_text(context: DispatchContext) -> HandlerResult:
+    """Return every line under ``root`` that matches ``query``.
+
+    ``root`` has already passed the sandboxed-path validator, so it is
+    absolute, normalized and symlink-free. The walk is the one ``find_paths``
+    uses: breadth-first, deterministic, denied paths pruned (and counted in
+    ``skipped``), symlinks reported but never followed, hidden entries omitted.
+    Only regular files whose basename matches ``files_pattern`` are opened, and
+    each is read with ``O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK`` and
+    ``fstat``-checked as a wiring guard against a raced replacement.
+
+    ``regex`` selects between the query as a regular expression and
+    ``re.escape(query)``; ``case_sensitive`` removes ``re.IGNORECASE``. The
+    pattern is length-capped at :data:`MAX_QUERY_PATTERN_LENGTH` and an
+    uncompilable regex is ``E_INVALID_ARGUMENT`` — never a raw ``re.error``.
+
+    The result is ``{root, query, regex, case_sensitive, matches, count,
+    files_searched, truncated}``; each match carries absolute ``path``,
+    ``relative_path``, 1-based ``line`` and ``column``, the matched ``match``
+    text, the whole ``text`` line, and up to ``context_lines`` neighbouring
+    lines in ``before``/``after``.
+
+    ``truncated`` is true when any budget stopped the answer: ``max_matches``,
+    ``max_output_bytes``, ``max_visited``, the per-file ``max_input_bytes``,
+    the 64 MiB total input budget, or the cooperative deadline. An expired
+    deadline returns the hits collected so far instead of raising (plan section
+    6), which is the one deliberate difference from ``find_paths``.
+    """
+    arguments = context.arguments
+    root = _string_argument(arguments, "root")
+    files_pattern = _pattern_argument(arguments, "files_pattern", DEFAULT_FILES_PATTERN)
+    query = _query_argument(arguments, "query")
+    regex = _bool_argument(arguments, "regex", False)
+    case_sensitive = _bool_argument(arguments, "case_sensitive", False)
+    context_lines = _bounded_int_argument(
+        arguments,
+        "context_lines",
+        DEFAULT_CONTEXT_LINES,
+        minimum=0,
+        maximum=MAX_CONTEXT_LINES,
+    )
+    requested_matches = _positive_int_argument(arguments, "max_matches", DEFAULT_MAX_MATCHES)
+
+    limits = context.limits
+    max_matches = min(
+        requested_matches,
+        _positive_limit(limits, "max_matches", DEFAULT_MAX_MATCHES),
+    )
+    max_input_bytes = _positive_limit(limits, "max_input_bytes", DEFAULT_MAX_INPUT_BYTES)
+    max_visited = _positive_limit(limits, "max_visited", DEFAULT_MAX_VISITED)
+    max_depth = _positive_limit(limits, "max_depth", DEFAULT_MAX_DEPTH)
+    max_output_bytes = _positive_limit(limits, "max_output_bytes", DEFAULT_MAX_OUTPUT_BYTES)
+
+    pattern = _compile_query(query, regex=regex, case_sensitive=case_sensitive)
+    deadline = context.deadline
+
+    stats = WalkStats()
+    matches: list[dict[str, object]] = []
+    bytes_out = 0
+    bytes_scanned = 0
+    files_searched = 0
+    truncated = False
+
+    for entry in walk_tree(
+        root,
+        max_depth=max_depth,
+        include_hidden=False,
+        max_visited=max_visited,
+        policy=context.policy,
+        stats=stats,
+        # The deadline is checked here, not inside the walker, because an
+        # expired budget must return partial hits instead of raising.
+        deadline=None,
+    ):
+        if _expired(deadline):
+            truncated = True
+            break
+        if entry.kind != "file" or not match(files_pattern, entry.name):
+            continue
+
+        remaining_total = DEFAULT_MAX_TOTAL_INPUT_BYTES - bytes_scanned
+        if remaining_total <= 0:
+            truncated = True
+            break
+        budget = min(max_input_bytes, remaining_total)
+        try:
+            content = _read_text(entry.path, max_bytes=budget, deadline=deadline)
+        except OSError:
+            # A file that vanished or became unreadable between ``lstat`` and
+            # ``open`` is counted, never silently dropped (finding M23).
+            stats.errors += 1
+            continue
+        if content is None:
+            # The fd was not a regular file: a raced replacement (FIFO, device).
+            stats.errors += 1
+            continue
+
+        files_searched += 1
+        bytes_scanned += content.bytes_read
+        if content.incomplete:
+            truncated = True
+
+        stop = False
+        for index, line in enumerate(content.lines):
+            if _expired(deadline):
+                truncated = True
+                stop = True
+                break
+            for found in pattern.finditer(line):
+                if len(matches) >= max_matches:
+                    truncated = True
+                    stop = True
+                    break
+                payload: dict[str, object] = {
+                    "path": entry.path,
+                    "relative_path": entry.relative_path,
+                    "line": index + 1,
+                    "column": found.start() + 1,
+                    "match": found.group(0),
+                    "text": line,
+                    "before": content.lines[max(0, index - context_lines) : index],
+                    "after": content.lines[index + 1 : index + 1 + context_lines],
+                }
+                payload_bytes = _encoded_size(payload)
+                if bytes_out + payload_bytes > max_output_bytes:
+                    truncated = True
+                    stop = True
+                    break
+                matches.append(payload)
+                bytes_out += payload_bytes
+            if stop:
+                break
+        if stop or content.deadline_hit:
+            break
+
+    if stats.truncated:
+        truncated = True
+    return HandlerResult(
+        data={
+            "root": root,
+            "query": query,
+            "regex": regex,
+            "case_sensitive": case_sensitive,
+            "matches": matches,
+            "count": len(matches),
+            "files_searched": files_searched,
+            "truncated": truncated,
+        },
+        truncated=truncated,
+        skipped=stats.skipped,
+        errors=stats.errors,
+        bytes_out=bytes_out,
+    )
+
+
+def _read_text(
+    path: str,
+    *,
+    max_bytes: int,
+    deadline: Deadline | None,
+) -> _FileText | None:
+    """Read ``path`` lossily as UTF-8 and split it into lines.
+
+    Returns ``None`` when the opened fd is not a regular file (a raced
+    replacement). Reads at most ``max_bytes``; one extra byte is probed to tell
+    "exactly at the cap" from "more follows", and that byte is discarded. The
+    deadline is checked before each chunk; expiry stops the read and is
+    reported through ``deadline_hit`` so the caller can return partial results
+    with ``truncated: true`` (plan section 6).
+
+    Line splitting follows ``read_file``: ``\\n`` only, a trailing ``\\r`` is
+    kept, and a final line without a newline counts. When the read stopped
+    before EOF, a trailing partial line is dropped because its completeness is
+    unknowable.
+    """
+    flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK
+    fd = os.open(path, flags)
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode):
+            return None
+        decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
+        pieces: list[str] = []
+        bytes_read = 0
+        more_follows = False
+        deadline_hit = False
+
+        while bytes_read < max_bytes:
+            if _expired(deadline):
+                deadline_hit = True
+                break
+            chunk = os.read(fd, min(SEARCH_CHUNK_BYTES, max_bytes - bytes_read))
+            if not chunk:
+                break
+            pieces.append(decoder.decode(chunk))
+            bytes_read += len(chunk)
+        else:
+            # The loop ended because the byte budget was reached, not at EOF.
+            more_follows = os.read(fd, 1) != b""
+        if not more_follows and not deadline_hit:
+            pieces.append(decoder.decode(b"", final=True))
+    finally:
+        os.close(fd)
+
+    lines = "".join(pieces).split("\n")
+    # Drop the empty tail of a trailing newline, or a partial line cut by the
+    # byte cap / deadline whose completeness cannot be known.
+    if lines and (lines[-1] == "" or more_follows or deadline_hit):
+        lines.pop()
+    return _FileText(
+        lines=lines,
+        bytes_read=bytes_read,
+        incomplete=more_follows or deadline_hit,
+        deadline_hit=deadline_hit,
+    )
+
+
+def _compile_query(query: str, *, regex: bool, case_sensitive: bool) -> re.Pattern[str]:
+    """Compile the query in-process, turning ``re.error`` into a plan code.
+
+    Literal mode escapes the query, so regex metacharacters are data. The
+    compiled pattern is only ever applied to strings we decoded ourselves; it
+    never reaches argv (plan T3).
+    """
+    source = query if regex else re.escape(query)
+    flags = 0 if case_sensitive else re.IGNORECASE
+    try:
+        return re.compile(source, flags)
+    except re.error:
+        # The pattern itself is not echoed: detail names the argument instead.
+        raise ExecutionError(
+            ErrorCode.E_INVALID_ARGUMENT,
+            reason="invalid_regex",
+            detail="query",
+        ) from None
+
+
+def _query_argument(arguments: Mapping[str, object], name: str) -> str:
+    """Return a non-empty query no longer than the backtracking guard."""
+    value = _string_argument(arguments, name)
+    if len(value) > MAX_QUERY_PATTERN_LENGTH:
+        raise ExecutionError(
+            ErrorCode.E_INVALID_ARGUMENT,
+            reason="query_too_long",
+            detail=name,
+        )
+    return value
+
+
+def _expired(deadline: Deadline | None) -> bool:
+    """Return whether the cooperative budget is exhausted (``None`` never is)."""
+    return deadline is not None and deadline.expired
+
+
+def _bounded_int_argument(
+    arguments: Mapping[str, object],
+    name: str,
+    fallback: int,
+    *,
+    minimum: int,
+    maximum: int,
+) -> int:
+    """Return an integer argument inside ``[minimum, maximum]``, or ``fallback``."""
+    value = arguments.get(name)
+    if value is None:
+        return fallback
+    if isinstance(value, bool) or not isinstance(value, int) or not minimum <= value <= maximum:
+        raise ExecutionError(
+            ErrorCode.E_INVALID_ARGUMENT,
+            reason="argument_out_of_range",
+            detail=name,
+        )
+    return value
+
+
 def _matches(
     entry: WalkEntry,
     name_pattern: str,
@@ -457,8 +806,9 @@ def _positive_limit(limits: Mapping[str, int], key: str, fallback: int) -> int:
     return fallback
 
 
-#: Handlers this module contributes, keyed by logical catalog id. Rows 16-17
-#: extend the mapping; a host registers it with a ``HandlerRegistry``.
+#: Handlers this module contributes, keyed by logical catalog id. Row 17
+#: extends the mapping; a host registers it with a ``HandlerRegistry``.
 HANDLERS: Final[Mapping[str, Handler]] = {
     FIND_PATHS_HANDLER_ID: find_paths,
+    SEARCH_TEXT_HANDLER_ID: search_text,
 }
