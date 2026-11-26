@@ -474,8 +474,8 @@ def test_read_file_applies_argument_and_limit_fallbacks() -> None:
 
 
 def test_handlers_mapping_names_the_catalog_handler_id() -> None:
-    """The module exposes its handler under the catalog's logical id."""
-    assert {HANDLER_ID: read_file} == HANDLERS
+    """The module exposes ``read_file`` under the catalog's logical id."""
+    assert HANDLERS[HANDLER_ID] is read_file
     assert HANDLER_ID == "filesystem.read_file"
 
 

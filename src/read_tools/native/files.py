@@ -1,6 +1,6 @@
 """Native filesystem handlers (plan section 6, family 1).
 
-Row 11 implements ``read_file``; rows 12-14 add ``list_directory``,
+Rows 11-12 implement ``read_file`` and ``list_directory``; rows 13-14 add
 ``stat_path`` and ``hash_file`` to this module and extend :data:`HANDLERS`.
 
 The read-only contract is enforced here as well as in the executor:
@@ -29,34 +29,57 @@ newline counts as a line. ``truncated`` means the window requested by
 counted as truncation. When the input cap is hit, ``total_lines`` is ``null``
 and a trailing partial line is discarded, because its completeness cannot be
 known.
+
+``list_directory`` is the second family-1 handler. It walks breadth-first with
+``os.scandir`` and ``lstat`` (never ``realpath``), sorts every directory's
+entries before the entry limit is applied, reports symlinks without descending
+them, and omits denied entries while counting them in ``meta.skipped``. Its
+``data`` shape is ``{path, entries, count, truncated}``; each entry carries
+``name``, absolute ``path``, ``type``, ``size``, ``mtime`` and raw ``mode``.
+``depth`` counts the root's direct children as level 1, so ``depth=1`` is a
+plain single-directory listing. Hidden names start with ``.`` and are skipped
+unless ``include_hidden`` is true. Denied paths are checked before the hidden
+filter so a denied hidden entry is still visible in ``meta.skipped``.
 """
 
 from __future__ import annotations
 
 import codecs
+import json
 import os
 import stat
+from collections import deque
 from collections.abc import Mapping
+from dataclasses import dataclass
 from typing import Final
 
 from read_tools.envelope import ErrorCode
 from read_tools.executor import Deadline, DispatchContext, ExecutionError, HandlerResult
+from read_tools.policy import Policy
 from read_tools.registry import Handler
 
 __all__ = [
     "BINARY_MAGIC",
+    "DEFAULT_MAX_DEPTH",
+    "DEFAULT_MAX_ENTRIES",
     "DEFAULT_MAX_INPUT_BYTES",
     "DEFAULT_MAX_LINES",
     "DEFAULT_MAX_OUTPUT_BYTES",
+    "DEFAULT_MAX_VISITED",
     "HANDLERS",
+    "LIST_DIRECTORY_HANDLER_ID",
     "MAGIC_WINDOW_BYTES",
     "READ_CHUNK_BYTES",
     "classify_binary",
+    "list_directory",
     "read_file",
 ]
 
 #: Logical handler id of the catalog's ``read_file`` tool (plan section 5.1).
 HANDLER_ID: Final = "filesystem.read_file"
+
+#: Logical handler id of the catalog's ``list_directory`` tool.
+LIST_DIRECTORY_HANDLER_ID: Final = "filesystem.list_directory"
 
 #: Plan section 6: classify at most this many leading bytes for magic values.
 MAGIC_WINDOW_BYTES: Final = 8192
@@ -68,6 +91,9 @@ READ_CHUNK_BYTES: Final = 65536
 DEFAULT_MAX_INPUT_BYTES: Final = 1048576
 DEFAULT_MAX_OUTPUT_BYTES: Final = 262144
 DEFAULT_MAX_LINES: Final = 2000
+DEFAULT_MAX_ENTRIES: Final = 1000
+DEFAULT_MAX_DEPTH: Final = 8
+DEFAULT_MAX_VISITED: Final = 50000
 
 #: ``(classification, signature, offset)`` in the plan's order. The plan lists
 #: "gzip" and "GZ" separately; they are the same two-byte signature, so one
@@ -101,6 +127,17 @@ _FILE_TYPE_NAMES: Final[Mapping[int, str]] = {
     stat.S_IFSOCK: "socket",
     stat.S_IFCHR: "character_device",
     stat.S_IFBLK: "block_device",
+}
+
+#: The plan's closed entry-type vocabulary for ``list_directory`` (section 6).
+_ENTRY_TYPE_NAMES: Final[Mapping[int, str]] = {
+    stat.S_IFREG: "file",
+    stat.S_IFDIR: "dir",
+    stat.S_IFLNK: "symlink",
+    stat.S_IFIFO: "fifo",
+    stat.S_IFSOCK: "socket",
+    stat.S_IFCHR: "device",
+    stat.S_IFBLK: "device",
 }
 
 
@@ -321,6 +358,228 @@ def _file_type(mode: int) -> str:
     return _FILE_TYPE_NAMES.get(stat.S_IFMT(mode), "other")
 
 
+# ---------------------------------------------------------------------------
+# list_directory (row 12)
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True, slots=True)
+class _Listing:
+    """One directory entry after ``lstat`` and deny filtering."""
+
+    name: str
+    path: str
+    kind: str
+    size: int
+    mtime: float
+    mode: int
+    is_dir: bool
+
+    def to_data(self) -> dict[str, object]:
+        """Return the plan's entry projection, with an absolute path added."""
+        return {
+            "name": self.name,
+            "path": self.path,
+            "type": self.kind,
+            "size": self.size,
+            "mtime": self.mtime,
+            "mode": self.mode,
+        }
+
+
+def list_directory(context: DispatchContext) -> HandlerResult:
+    """List a directory breadth-first with deterministic ordering and bounds.
+
+    The ``path`` argument has already passed the sandboxed-path validator, so
+    it is absolute, normalized and symlink-free. Every *entry* is ``lstat``-ed
+    through :meth:`os.DirEntry.stat` with ``follow_symlinks=False``: a symlink
+    is reported as ``type: "symlink"`` but never queued for traversal.
+
+    Denied entries are omitted and counted in ``skipped``; a denied directory
+    is never opened, so its descendants are not visited at all. Hidden entries
+    (leading ``.``) are omitted unless ``include_hidden`` is true. The deny
+    check runs first, so a denied hidden entry is still counted as skipped.
+
+    ``depth`` is clipped by the merged ``max_depth`` limit; ``limit`` by
+    ``max_entries``. Work is additionally bounded by ``max_visited`` (entries
+    examined) and ``max_output_bytes`` (encoded entry payload). Each directory
+    is sorted before emission, and the raw ``scandir`` list is name-sorted
+    before a ``max_visited`` cut, so a budgeted result is still reproducible.
+
+    An unreadable nested directory increments ``errors`` instead of aborting
+    the listing; an unreadable *root* propagates the ``OSError`` so the
+    executor can map ``ENOTDIR``/``EACCES`` to the plan's error codes.
+    """
+    arguments = context.arguments
+    path = _string_argument(arguments, "path")
+    depth = _positive_int_argument(arguments, "depth", 1)
+    include_hidden = _bool_argument(arguments, "include_hidden", False)
+    limit = _positive_int_argument(arguments, "limit", DEFAULT_MAX_ENTRIES)
+    sort_key = _enum_argument(arguments, "sort", "name", ("name", "mtime", "size"))
+    order = _enum_argument(arguments, "order", "asc", ("asc", "desc"))
+
+    limits = context.limits
+    max_entries = _positive_limit(limits, "max_entries", DEFAULT_MAX_ENTRIES)
+    max_depth = _positive_limit(limits, "max_depth", DEFAULT_MAX_DEPTH)
+    max_visited = _positive_limit(limits, "max_visited", DEFAULT_MAX_VISITED)
+    max_output_bytes = _positive_limit(limits, "max_output_bytes", DEFAULT_MAX_OUTPUT_BYTES)
+
+    entries, skipped, errors, truncated, bytes_out = _walk_directory(
+        path,
+        depth=min(depth, max_depth),
+        include_hidden=include_hidden,
+        limit=min(limit, max_entries),
+        max_visited=max_visited,
+        max_output_bytes=max_output_bytes,
+        sort_key=sort_key,
+        order=order,
+        policy=context.policy,
+        deadline=context.deadline,
+    )
+
+    return HandlerResult(
+        data={
+            "path": path,
+            "entries": [entry.to_data() for entry in entries],
+            "count": len(entries),
+            "truncated": truncated,
+        },
+        truncated=truncated,
+        skipped=skipped,
+        errors=errors,
+        bytes_out=bytes_out,
+    )
+
+
+def _walk_directory(
+    root: str,
+    *,
+    depth: int,
+    include_hidden: bool,
+    limit: int,
+    max_visited: int,
+    max_output_bytes: int,
+    sort_key: str,
+    order: str,
+    policy: Policy,
+    deadline: Deadline | None,
+) -> tuple[list[_Listing], int, int, bool, int]:
+    """Breadth-first walk used by :func:`list_directory`.
+
+    Returns ``(entries, skipped, errors, truncated, bytes_out)``.
+    """
+    entries: list[_Listing] = []
+    skipped = 0
+    errors = 0
+    truncated = False
+    bytes_out = 0
+    visited = 0
+    stop = False
+    first_directory = True
+    queue: deque[tuple[str, int]] = deque([(root, 1)])
+
+    while queue and not stop:
+        if deadline is not None:
+            deadline.check()
+        if len(entries) >= limit:
+            truncated = True
+            break
+        if visited >= max_visited:
+            truncated = True
+            break
+
+        directory, level = queue.popleft()
+        try:
+            with os.scandir(directory) as scanner:
+                # Name order before the visited budget makes a cut reproducible.
+                raw = sorted(scanner, key=lambda item: item.name)
+        except OSError:
+            if first_directory:
+                raise
+            errors += 1
+            continue
+        first_directory = False
+
+        candidates: list[_Listing] = []
+        position = 0
+        while position < len(raw):
+            if visited >= max_visited:
+                truncated = True
+                stop = True
+                break
+            item = raw[position]
+            position += 1
+            visited += 1
+            if deadline is not None:
+                deadline.check()
+
+            name = item.name
+            full_path = os.path.join(directory, name)
+            if policy.denies(full_path):
+                skipped += 1
+                continue
+            if not include_hidden and name.startswith("."):
+                continue
+            try:
+                info = item.stat(follow_symlinks=False)
+            except OSError:
+                errors += 1
+                continue
+            candidates.append(_listing_from(item.name, full_path, info))
+
+        candidates.sort(
+            key=lambda entry: (_listing_sort_value(entry, sort_key), entry.name),
+            reverse=order == "desc",
+        )
+        for candidate in candidates:
+            if len(entries) >= limit:
+                truncated = True
+                stop = True
+                break
+            data = candidate.to_data()
+            payload_bytes = len(
+                json.dumps(data, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+            )
+            if bytes_out + payload_bytes > max_output_bytes:
+                truncated = True
+                stop = True
+                break
+            entries.append(candidate)
+            bytes_out += payload_bytes
+            if candidate.is_dir and level < depth:
+                queue.append((candidate.path, level + 1))
+
+    return entries, skipped, errors, truncated, bytes_out
+
+
+def _listing_from(name: str, path: str, info: os.stat_result) -> _Listing:
+    """Build a :class:`_Listing` from one ``lstat`` result."""
+    mode = info.st_mode
+    return _Listing(
+        name=name,
+        path=path,
+        kind=_entry_type(mode),
+        size=info.st_size,
+        mtime=info.st_mtime,
+        mode=mode,
+        is_dir=stat.S_ISDIR(mode),
+    )
+
+
+def _entry_type(mode: int) -> str:
+    """Return the plan's entry-type name for an ``lstat`` mode."""
+    return _ENTRY_TYPE_NAMES.get(stat.S_IFMT(mode), "other")
+
+
+def _listing_sort_value(entry: _Listing, sort_key: str) -> str | int | float:
+    """Return the primary sort value for ``sort_key`` (name is the fallback)."""
+    if sort_key == "mtime":
+        return entry.mtime
+    if sort_key == "size":
+        return entry.size
+    return entry.name
+
+
 def _string_argument(arguments: Mapping[str, object], name: str) -> str:
     """Return a string argument or fail through the closed error enum."""
     value = arguments.get(name)
@@ -343,6 +602,35 @@ def _positive_int_argument(arguments: Mapping[str, object], name: str, fallback:
     return value
 
 
+def _bool_argument(arguments: Mapping[str, object], name: str, fallback: bool) -> bool:
+    """Return a boolean argument, or ``fallback`` when absent."""
+    value = arguments.get(name)
+    if value is None:
+        return fallback
+    if not isinstance(value, bool):
+        raise ExecutionError(
+            ErrorCode.E_INVALID_ARGUMENT, reason="argument_not_a_bool", detail=name
+        )
+    return value
+
+
+def _enum_argument(
+    arguments: Mapping[str, object],
+    name: str,
+    fallback: str,
+    allowed: tuple[str, ...],
+) -> str:
+    """Return a closed-set string argument, or ``fallback`` when absent."""
+    value = arguments.get(name)
+    if value is None:
+        return fallback
+    if not isinstance(value, str) or value not in allowed:
+        raise ExecutionError(
+            ErrorCode.E_INVALID_ARGUMENT, reason="argument_not_in_enum", detail=name
+        )
+    return value
+
+
 def _positive_limit(limits: Mapping[str, int], key: str, fallback: int) -> int:
     """Return a positive merged limit, or ``fallback`` when absent."""
     value = limits.get(key)
@@ -351,6 +639,9 @@ def _positive_limit(limits: Mapping[str, int], key: str, fallback: int) -> int:
     return fallback
 
 
-#: Handlers this module contributes, keyed by logical catalog id. Rows 12-14
+#: Handlers this module contributes, keyed by logical catalog id. Rows 13-14
 #: extend the mapping; a host registers it with a ``HandlerRegistry``.
-HANDLERS: Final[Mapping[str, Handler]] = {HANDLER_ID: read_file}
+HANDLERS: Final[Mapping[str, Handler]] = {
+    HANDLER_ID: read_file,
+    LIST_DIRECTORY_HANDLER_ID: list_directory,
+}
