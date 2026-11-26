@@ -38,7 +38,7 @@ from typing import Any, Final
 import pytest
 from jsonschema import Draft202012Validator
 
-from read_tools.argv.git import GIT_LOG_TOOL_NAME
+from read_tools.argv.git import GIT_DIFF_TOOL_NAME, GIT_LOG_TOOL_NAME
 from read_tools.catalog import Catalog, CatalogTool, load_catalog
 from read_tools.cli import CatalogCommandRunner, build_registry
 from read_tools.envelope import Envelope, ErrorCode
@@ -98,6 +98,17 @@ GIT_LOG_STDOUT: Final = (
     + "\n"
 )
 
+#: Recorded ``git diff`` output: a unified diff of one file, contiguous lines.
+GIT_DIFF_STDOUT: Final = (
+    "diff --git a/first.txt b/first.txt\n"
+    "index 1111111..2222222 100644\n"
+    "--- a/first.txt\n"
+    "+++ b/first.txt\n"
+    "@@ -1 +1 @@\n"
+    "-alpha\n"
+    "+alpha beta\n"
+)
+
 #: Synthetic filesystem statistics keep ``disk_usage`` byte-for-byte repeatable.
 STATVFS_RESULT: Final = os.statvfs_result((4096, 4096, 1000, 250, 200, 5000, 4000, 3900, 0, 255))
 
@@ -142,7 +153,14 @@ def git_log_call(repo: Path) -> dict[str, Any]:
     return {"repo_path": str(repo), "revision": "HEAD", "count": 5}
 
 
-TOOL_NAMES: Final[tuple[str, ...]] = tuple(sorted((*representative_calls(), GIT_LOG_TOOL_NAME)))
+def git_diff_call(repo: Path) -> dict[str, Any]:
+    """Return a representative ``git_diff`` call for a generated working tree."""
+    return {"repo_path": str(repo), "staged": False, "path": "first.txt"}
+
+
+TOOL_NAMES: Final[tuple[str, ...]] = tuple(
+    sorted((*representative_calls(), GIT_LOG_TOOL_NAME, GIT_DIFF_TOOL_NAME))
+)
 
 
 def process_stat_line(pid: int, comm: str) -> str:
@@ -206,7 +224,9 @@ class RecordedCommandRunner:
             stdout = DPKG_STDOUT
         elif tool.name == GIT_LOG_TOOL_NAME:
             stdout = GIT_LOG_STDOUT
-        else:  # pragma: no cover - the shipped catalog has exactly three argv tools
+        elif tool.name == GIT_DIFF_TOOL_NAME:
+            stdout = GIT_DIFF_STDOUT
+        else:  # pragma: no cover - the shipped catalog has exactly four argv tools
             raise AssertionError(f"unexpected argv tool {tool.name!r}")
         return HandlerResult(
             data={"stdout": stdout, "stderr": ""},
@@ -265,7 +285,11 @@ def calls(tmp_path: Path) -> dict[str, dict[str, Any]]:
     """
     repo = tmp_path / "repo"
     (repo / ".git").mkdir(parents=True)
-    return {**representative_calls(), GIT_LOG_TOOL_NAME: git_log_call(repo)}
+    return {
+        **representative_calls(),
+        GIT_LOG_TOOL_NAME: git_log_call(repo),
+        GIT_DIFF_TOOL_NAME: git_diff_call(repo),
+    }
 
 
 @pytest.fixture()
@@ -330,7 +354,7 @@ def test_the_matrix_covers_exactly_the_shipped_catalog(
 ) -> None:
     """The integration matrix names every shipped tool, and nothing else."""
     assert set(calls) == set(catalog.tool_names)
-    assert len(TOOL_NAMES) == 17
+    assert len(TOOL_NAMES) == 18
     for tool in catalog.tools:
         assert tool.read_only is True
         assert tool.returns is not None

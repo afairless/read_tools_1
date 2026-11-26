@@ -1783,6 +1783,122 @@
         "max_output_bytes": 262144,
         "timeout_seconds": 10
       }
+    },
+    {
+      "name": "git_diff",
+      "title": "Git worktree diff",
+      "category": "vcs",
+      "read_only": true,
+      "description": "Shows the unified diff of a local git repository worktree or index with one fixed read-only git diff command. Never stages, commits, checks out, or runs a hook, pager, external diff program, or text conversion filter.",
+      "exec": {
+        "kind": "argv",
+        "binary": "git",
+        "argv": [
+          "--no-pager",
+          "--no-optional-locks",
+          "-c",
+          "core.fsmonitor=false",
+          "diff",
+          "--no-ext-diff",
+          "--no-textconv",
+          "--no-color",
+          "--no-renames"
+        ],
+        "cwd_slot": "repo_path",
+        "env": {
+          "PATH": "/usr/bin:/usr/sbin",
+          "LC_ALL": "C",
+          "GIT_CONFIG_GLOBAL": "/dev/null",
+          "GIT_CONFIG_NOSYSTEM": "1",
+          "GIT_ATTR_NOSYSTEM": "1",
+          "GIT_OPTIONAL_LOCKS": "0",
+          "GIT_TERMINAL_PROMPT": "0",
+          "GIT_PAGER": "cat",
+          "TERM": "dumb"
+        },
+        "stdin": "devnull"
+      },
+      "parameters": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "repo_path"
+        ],
+        "properties": {
+          "repo_path": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 4096,
+            "x-validator": "sandboxed-path",
+            "description": "Repository working tree to inspect. Must not start with '-'."
+          },
+          "staged": {
+            "type": "boolean",
+            "default": false,
+            "description": "Compare the staged index against HEAD instead of the worktree against the index."
+          },
+          "path": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 4096,
+            "x-validator": "repo-relative-path",
+            "description": "Repository-relative path to restrict the diff to. Absent means the whole worktree."
+          }
+        }
+      },
+      "returns": {
+        "type": "object",
+        "description": "Unified diff of one repository worktree or index.",
+        "required": [
+          "repo_path",
+          "staged",
+          "path",
+          "text",
+          "bytes",
+          "lines",
+          "truncated"
+        ],
+        "additionalProperties": false,
+        "properties": {
+          "repo_path": {
+            "type": "string",
+            "description": "Validated repository working tree the child ran in."
+          },
+          "staged": {
+            "type": "boolean",
+            "description": "True when the index was compared against HEAD."
+          },
+          "path": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Validated repository-relative path the diff was restricted to, or null for the whole worktree."
+          },
+          "text": {
+            "type": "string",
+            "description": "Diff text exactly as the sanitised child produced it."
+          },
+          "bytes": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "Length of text in UTF-8 bytes."
+          },
+          "lines": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "Number of lines in text."
+          },
+          "truncated": {
+            "type": "boolean",
+            "description": "True when the output cap stopped the diff."
+          }
+        }
+      },
+      "limits": {
+        "max_output_bytes": 262144,
+        "timeout_seconds": 10
+      }
     }
   ]
 }

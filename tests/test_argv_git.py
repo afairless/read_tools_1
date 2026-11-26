@@ -45,6 +45,15 @@ from jsonschema import Draft202012Validator
 from read_tools.argv.git import (
     GIT_BINARY,
     GIT_CWD_SLOT,
+    GIT_DIFF_BASE_ARGV,
+    GIT_DIFF_DEFAULT_STAGED,
+    GIT_DIFF_LIMITS,
+    GIT_DIFF_PATH_TERMINATOR,
+    GIT_DIFF_RETURNS,
+    GIT_DIFF_STAGED_TOKEN,
+    GIT_DIFF_STDIN,
+    GIT_DIFF_TOOL,
+    GIT_DIFF_TOOL_NAME,
     GIT_ENV,
     GIT_GLOBAL_ARGV,
     GIT_LOG_BASE_ARGV,
@@ -59,9 +68,12 @@ from read_tools.argv.git import (
     GIT_LOG_STDIN,
     GIT_LOG_TOOL,
     GIT_LOG_TOOL_NAME,
+    GitDiffRunner,
     GitLogRunner,
     parse_git_log,
+    render_git_diff_argv,
     render_git_log_argv,
+    require_git_diff_tool,
     require_git_log_tool,
 )
 from read_tools.catalog import Catalog, CatalogTool
@@ -159,14 +171,33 @@ def make_catalog() -> Catalog:
     return Catalog.from_document(make_document(), expected_tool_count=1)
 
 
+def make_diff_tool() -> CatalogTool:
+    """Return the shipped ``git_diff`` entry as an executor-facing tool."""
+    return CatalogTool.from_mapping(GIT_DIFF_TOOL)
+
+
+def make_diff_document() -> dict[str, Any]:
+    """Return a one-tool catalog document around the shipped diff entry."""
+    document = make_document()
+    document["catalog"] = {**document["catalog"], "description": "Test catalog for git_diff."}
+    document["tools"] = [copy.deepcopy(dict(GIT_DIFF_TOOL))]
+    return document
+
+
+def make_diff_catalog() -> Catalog:
+    """Load the one-tool diff document through the real loader and linter."""
+    return Catalog.from_document(make_diff_document(), expected_tool_count=1)
+
+
 def make_context(
     arguments: Mapping[str, Any],
     *,
     roots: tuple[str, ...] | None = None,
+    tool: str = GIT_LOG_TOOL_NAME,
 ) -> DispatchContext:
     """Build the validated context the executor would hand to the runner."""
     return DispatchContext(
-        tool=GIT_LOG_TOOL_NAME,
+        tool=tool,
         arguments=dict(arguments),
         limits=dict(DEFAULT_LIMITS),
         policy=Policy(allowed_roots=roots if roots is not None else (os.path.expanduser("~"),)),
@@ -850,3 +881,613 @@ def test_the_cli_router_leaves_other_argv_tools_untouched(tmp_path: Path) -> Non
     assert isinstance(result, Mapping)
     assert result["stdout"] == "raw"
     assert delegate.calls[0][0] is tool
+
+
+# ---------------------------------------------------------------------------
+# git_diff: catalog entry, environment and template (v1.1 plan §4.2)
+# ---------------------------------------------------------------------------
+
+
+def test_the_diff_entry_pins_the_plan_template_and_safe_spawn_options() -> None:
+    """The entry is the §4.2 template: fixed binary, ``cwd_slot``, no slots."""
+    execution = GIT_DIFF_TOOL["exec"]
+
+    assert GIT_DIFF_TOOL["name"] == GIT_DIFF_TOOL_NAME == "git_diff"
+    assert GIT_DIFF_TOOL["read_only"] is True
+    assert GIT_DIFF_TOOL["category"] == "vcs"
+    assert execution["kind"] == "argv"
+    assert execution["binary"] == GIT_BINARY == "git"
+    assert tuple(execution["argv"]) == GIT_DIFF_BASE_ARGV
+    assert "slots" not in execution
+    assert execution["cwd_slot"] == GIT_CWD_SLOT == "repo_path"
+    assert "cwd" not in execution, "cwd and cwd_slot are mutually exclusive"
+    assert execution["stdin"] == GIT_DIFF_STDIN == "devnull"
+    assert GIT_DIFF_TOOL["limits"] == dict(GIT_DIFF_LIMITS)
+
+
+def test_the_diff_template_is_exactly_the_plan_tokens_in_order() -> None:
+    """The base template is byte-identical to plan §4.2, in order."""
+    assert GIT_DIFF_BASE_ARGV == (
+        "--no-pager",
+        "--no-optional-locks",
+        "-c",
+        "core.fsmonitor=false",
+        "diff",
+        "--no-ext-diff",
+        "--no-textconv",
+        "--no-color",
+        "--no-renames",
+    )
+    assert GIT_DIFF_BASE_ARGV[: len(GIT_GLOBAL_ARGV)] == GIT_GLOBAL_ARGV
+
+
+def test_the_diff_template_has_no_slot_placeholder_and_no_write_verb() -> None:
+    """No caller value is a slot, and no write verb is reachable through it."""
+    write_verbs = {
+        "add",
+        "commit",
+        "checkout",
+        "switch",
+        "restore",
+        "reset",
+        "clean",
+        "fetch",
+        "pull",
+        "push",
+        "merge",
+        "rebase",
+        "cherry-pick",
+        "apply",
+        "am",
+        "gc",
+        "prune",
+        "repack",
+        "update-index",
+        "config",
+        "status",
+    }
+    assert all("{" not in item and "}" not in item for item in GIT_DIFF_BASE_ARGV)
+    assert write_verbs.isdisjoint(GIT_DIFF_BASE_ARGV)
+    assert GIT_DIFF_BASE_ARGV.count("diff") == 1
+    assert GIT_DIFF_PATH_TERMINATOR not in GIT_DIFF_BASE_ARGV, "the terminator is appended"
+
+
+def test_the_diff_child_environment_is_the_git_plan_list() -> None:
+    """The diff entry repeats §7.1 verbatim; the child env is not additive."""
+    assert GIT_DIFF_TOOL["exec"]["env"] == dict(GIT_ENV)
+    assert "GIT_EXTERNAL_DIFF" not in GIT_DIFF_TOOL["exec"]["env"]
+
+
+def test_the_diff_entry_is_schema_valid_and_linter_clean() -> None:
+    """The catalog can carry this entry unchanged (plan §5.6, §5.7)."""
+    document = make_diff_document()
+    schema = json.loads(SCHEMA_PATH.read_text(encoding="utf-8"))
+
+    Draft202012Validator(schema).validate(document)
+    assert lint_catalog(document, expected_tool_count=1) == []
+
+
+def test_the_diff_loader_keeps_every_template_field_verbatim() -> None:
+    """Loading performs no rewrite of argv, env, ``cwd_slot`` or limits."""
+    tool = make_diff_catalog().tool(GIT_DIFF_TOOL_NAME)
+
+    assert tool is not None
+    assert tool.exec_kind == "argv"
+    assert tool.binary == GIT_BINARY
+    assert tool.argv == GIT_DIFF_BASE_ARGV
+    assert tool.slots == {}
+    assert tool.env == GIT_ENV
+    assert tool.cwd is None
+    assert tool.cwd_slot == GIT_CWD_SLOT
+    assert tool.stdin == GIT_DIFF_STDIN
+    assert tool.limits == GIT_DIFF_LIMITS
+
+
+def test_the_diff_parameters_declare_the_plan_validators_and_defaults() -> None:
+    """``repo_path``/``path`` are validated; ``staged`` is a plain boolean."""
+    properties = GIT_DIFF_TOOL["parameters"]["properties"]
+
+    assert GIT_DIFF_TOOL["parameters"]["required"] == ["repo_path"]
+    assert properties["repo_path"]["x-validator"] == "sandboxed-path"
+    assert properties["staged"]["type"] == "boolean"
+    assert properties["staged"]["default"] is False is GIT_DIFF_DEFAULT_STAGED
+    assert "x-validator" not in properties["staged"]
+    assert properties["path"]["x-validator"] == "repo-relative-path"
+    assert "default" not in properties["path"], "absence means the whole worktree"
+
+
+def test_the_diff_returns_declare_a_nullable_path() -> None:
+    """``path`` is ``null`` for the whole worktree, never an empty string."""
+    assert GIT_DIFF_RETURNS["required"] == [
+        "repo_path",
+        "staged",
+        "path",
+        "text",
+        "bytes",
+        "lines",
+        "truncated",
+    ]
+    assert GIT_DIFF_RETURNS["properties"]["path"]["type"] == ["string", "null"]
+
+    validator = Draft202012Validator(GIT_DIFF_RETURNS)
+    for path in (None, "src/app.py"):
+        payload = {
+            "repo_path": "/tmp/repo",
+            "staged": False,
+            "path": path,
+            "text": "",
+            "bytes": 0,
+            "lines": 0,
+            "truncated": False,
+        }
+        assert list(validator.iter_errors(payload)) == [], path
+
+
+# ---------------------------------------------------------------------------
+# git_diff: rendering the closed append set
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("staged", "path", "expected"),
+    [
+        (False, None, GIT_DIFF_BASE_ARGV),
+        (True, None, (*GIT_DIFF_BASE_ARGV, GIT_DIFF_STAGED_TOKEN)),
+        (False, "first.txt", (*GIT_DIFF_BASE_ARGV, GIT_DIFF_PATH_TERMINATOR, "first.txt")),
+        (
+            True,
+            "a/b.txt",
+            (*GIT_DIFF_BASE_ARGV, GIT_DIFF_STAGED_TOKEN, GIT_DIFF_PATH_TERMINATOR, "a/b.txt"),
+        ),
+        (False, "dot.name/file", (*GIT_DIFF_BASE_ARGV, GIT_DIFF_PATH_TERMINATOR, "dot.name/file")),
+    ],
+)
+def test_the_rendered_diff_argv_is_the_closed_append_set(
+    staged: bool,
+    path: str | None,
+    expected: tuple[str, ...],
+) -> None:
+    """Every combination renders exactly base plus the plan's closed set."""
+    rendered = render_git_diff_argv(GIT_DIFF_BASE_ARGV, staged=staged, path=path)
+
+    assert rendered == expected
+    assert rendered[: len(GIT_DIFF_BASE_ARGV)] == GIT_DIFF_BASE_ARGV
+
+
+def test_the_terminator_immediately_precedes_the_only_caller_value() -> None:
+    """``--`` precedes the validated path, and the stage token precedes ``--``."""
+    rendered = render_git_diff_argv(GIT_DIFF_BASE_ARGV, staged=True, path="a/b.txt")
+
+    assert rendered[-2] == GIT_DIFF_PATH_TERMINATOR == "--"
+    assert rendered[-1] == "a/b.txt"
+    assert rendered[:-2] == (*GIT_DIFF_BASE_ARGV, GIT_DIFF_STAGED_TOKEN)
+
+
+def test_the_whole_worktree_argv_is_byte_identical_to_the_template() -> None:
+    """With no ``staged`` and no ``path`` the child sees the template itself."""
+    rendered = render_git_diff_argv(GIT_DIFF_BASE_ARGV, staged=False, path=None)
+
+    assert rendered == tuple(GIT_DIFF_TOOL["exec"]["argv"])
+
+
+@pytest.mark.parametrize("staged", [0, 1, "false", "true", [], {}, 0.0])
+def test_a_non_boolean_staged_is_refused(staged: object) -> None:
+    """Only a real boolean can add the fixed stage token."""
+    with pytest.raises(ExecutionError) as caught:
+        render_git_diff_argv(GIT_DIFF_BASE_ARGV, staged=cast(Any, staged), path=None)
+
+    assert caught.value.code is ErrorCode.E_INVALID_ARGUMENT
+    assert caught.value.reason == "argument_not_boolean"
+
+
+@pytest.mark.parametrize(
+    "path",
+    [
+        "",
+        "/etc/passwd",
+        "../x",
+        "a/../b",
+        "a//b",
+        "./a",
+        "a/./b",
+        "a*b",
+        "a?b",
+        "a[b]",
+        "a\nb",
+        "a b",
+        "-x",
+        "a/-b",
+        "a\\b",
+        "~x",
+        "x" * 4097,
+    ],
+)
+def test_an_invalid_repo_relative_path_is_refused(path: str) -> None:
+    """Absolute, parent, glob, control, whitespace and dash forms never render."""
+    with pytest.raises(ExecutionError) as caught:
+        render_git_diff_argv(GIT_DIFF_BASE_ARGV, staged=False, path=path)
+
+    assert caught.value.code is ErrorCode.E_INVALID_ARGUMENT
+    assert caught.value.reason in {"path_missing", "path_invalid"}
+
+
+@pytest.mark.parametrize("path", [3, b"a", ["a"], {"a": 1}])
+def test_a_non_string_path_is_refused_as_missing(path: object) -> None:
+    """Only ``None`` means absence; another type is a caller bug."""
+    with pytest.raises(ExecutionError) as caught:
+        render_git_diff_argv(GIT_DIFF_BASE_ARGV, staged=False, path=cast(Any, path))
+
+    assert caught.value.code is ErrorCode.E_INVALID_ARGUMENT
+    assert caught.value.reason == "path_missing"
+
+
+@pytest.mark.parametrize(
+    "base",
+    [
+        (*GIT_DIFF_BASE_ARGV, "--stat"),
+        ("diff",),
+        tuple(item for item in GIT_DIFF_BASE_ARGV if item != "diff"),
+        (*GIT_GLOBAL_ARGV, "log"),
+        (*GIT_DIFF_BASE_ARGV, "--output=/tmp/leak.patch"),
+    ],
+)
+def test_a_rewritten_diff_base_is_refused_by_the_renderer(base: tuple[str, ...]) -> None:
+    """A different subcommand or an output-sink flag is not expressible."""
+    with pytest.raises(ExecutionError) as caught:
+        render_git_diff_argv(base, staged=False, path=None)
+
+    assert caught.value.code is ErrorCode.E_INTERNAL
+    assert caught.value.reason == "argv_template_mismatch"
+
+
+# ---------------------------------------------------------------------------
+# git_diff: runner
+# ---------------------------------------------------------------------------
+
+
+def test_the_diff_runner_returns_the_declared_payload(tmp_path: Path) -> None:
+    """The child's raw stdout becomes ``text``/``bytes``/``lines`` verbatim."""
+    repo = fake_repo(tmp_path / "repo")
+    stdout = "diff --git a/x b/x\n--- a/x\n+++ b/x\n"
+    delegate = FakeRunner(
+        HandlerResult(
+            data={"stdout": stdout, "stderr": ""},
+            exit_code=0,
+            bytes_out=len(stdout.encode()),
+            skipped=1,
+        )
+    )
+    context = make_context(
+        {"repo_path": str(repo), "path": "x"},
+        tool=GIT_DIFF_TOOL_NAME,
+    )
+
+    result = GitDiffRunner(delegate).run(make_diff_tool(), context)
+
+    assert result.data == {
+        "repo_path": str(repo),
+        "staged": False,
+        "path": "x",
+        "text": stdout,
+        "bytes": len(stdout.encode()),
+        "lines": 3,
+        "truncated": False,
+    }
+    assert result.exit_code == 0
+    assert result.bytes_out == len(stdout.encode())
+    assert result.skipped == 1
+    assert delegate.calls[0][0].argv == (*GIT_DIFF_BASE_ARGV, "--", "x")
+
+
+def test_an_absent_path_is_reported_as_null_and_the_stage_flag_as_false(
+    tmp_path: Path,
+) -> None:
+    """Absence is ``null``/``false``, and the argv stays the bare template."""
+    repo = fake_repo(tmp_path / "repo")
+    delegate = FakeRunner({"stdout": "", "stderr": ""})
+
+    result = GitDiffRunner(delegate).run(
+        make_diff_tool(),
+        make_context({"repo_path": str(repo)}, tool=GIT_DIFF_TOOL_NAME),
+    )
+
+    assert result.data["path"] is None
+    assert result.data["staged"] is False
+    assert result.data["text"] == ""
+    assert result.data["bytes"] == 0
+    assert result.data["lines"] == 0
+    assert delegate.calls[0][0].argv == GIT_DIFF_BASE_ARGV
+
+
+def test_the_diff_runner_propagates_truncation(tmp_path: Path) -> None:
+    """Truncation is reported both as a counter and in the payload."""
+    repo = fake_repo(tmp_path / "repo")
+    delegate = FakeRunner(
+        HandlerResult(data={"stdout": "diff --git\n", "stderr": ""}, truncated=True)
+    )
+
+    result = GitDiffRunner(delegate).run(
+        make_diff_tool(),
+        make_context({"repo_path": str(repo), "staged": True}, tool=GIT_DIFF_TOOL_NAME),
+    )
+
+    assert result.truncated is True
+    assert result.data["truncated"] is True
+    assert result.data["staged"] is True
+    assert delegate.calls[0][0].argv == (*GIT_DIFF_BASE_ARGV, GIT_DIFF_STAGED_TOKEN)
+
+
+@pytest.mark.parametrize(
+    ("arguments", "reason"),
+    [
+        ({"repo_path": 1}, "argument_not_string"),
+        ({"repo_path": ""}, "argument_not_string"),
+        ({"staged": "yes"}, "argument_not_boolean"),
+        ({"staged": 1}, "argument_not_boolean"),
+        ({"path": "/etc/passwd"}, "path_invalid"),
+        ({"path": "../escape"}, "path_invalid"),
+        ({"path": 3}, "path_missing"),
+    ],
+)
+def test_the_diff_runner_re_checks_its_arguments_before_spawning(
+    tmp_path: Path,
+    arguments: dict[str, Any],
+    reason: str,
+) -> None:
+    """A context mutated after validation cannot widen the append set."""
+    repo = fake_repo(tmp_path / "repo")
+    delegate = FakeRunner({"stdout": "", "stderr": ""})
+    supplied = {"repo_path": str(repo), **arguments}
+
+    with pytest.raises(ExecutionError) as caught:
+        GitDiffRunner(delegate).run(
+            make_diff_tool(),
+            make_context(supplied, tool=GIT_DIFF_TOOL_NAME),
+        )
+
+    assert caught.value.code is ErrorCode.E_INVALID_ARGUMENT
+    assert caught.value.reason == reason
+    assert delegate.calls == []
+
+
+@pytest.mark.parametrize(
+    ("changes", "reason"),
+    [
+        ({"name": "git_log"}, "git_diff_tool_name_mismatch"),
+        ({"exec_kind": "native"}, "git_diff_not_argv"),
+        ({"binary": "systemctl"}, "git_binary_mismatch"),
+        ({"argv": (*GIT_DIFF_BASE_ARGV, "--stat")}, "git_argv_mismatch"),
+        ({"argv": (*GIT_GLOBAL_ARGV, "log")}, "git_argv_mismatch"),
+        ({"cwd_slot": None}, "git_cwd_slot_mismatch"),
+        ({"cwd_slot": "path"}, "git_cwd_slot_mismatch"),
+        ({"env": {}}, "git_env_mismatch"),
+        ({"env": {**GIT_ENV, "GIT_PAGER": "less"}}, "git_env_mismatch"),
+    ],
+)
+def test_the_diff_runner_refuses_a_catalog_tool_mutated_after_load(
+    tmp_path: Path,
+    changes: dict[str, Any],
+    reason: str,
+) -> None:
+    """A rewritten template is refused before anything is spawned (plan §6)."""
+    repo = fake_repo(tmp_path / "repo")
+    tool = replace(make_diff_tool(), **changes)
+    delegate = FakeRunner({"stdout": "", "stderr": ""})
+
+    with pytest.raises(ExecutionError) as caught:
+        GitDiffRunner(delegate).run(
+            tool,
+            make_context({"repo_path": str(repo)}, tool=GIT_DIFF_TOOL_NAME),
+        )
+
+    assert caught.value.code is ErrorCode.E_INTERNAL
+    assert caught.value.reason == reason
+    assert delegate.calls == []
+
+
+def test_require_git_diff_tool_accepts_the_shipped_entry() -> None:
+    """The re-check is not vacuous: the shipped tool passes it."""
+    require_git_diff_tool(make_diff_tool())
+
+
+def test_a_directory_without_dot_git_is_not_a_repository_for_diff(tmp_path: Path) -> None:
+    """Upward discovery is prevented: no ``.git`` here means ``E_NOT_FOUND``."""
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    delegate = FakeRunner({"stdout": "", "stderr": ""})
+
+    with pytest.raises(ExecutionError) as caught:
+        GitDiffRunner(delegate).run(
+            make_diff_tool(),
+            make_context({"repo_path": str(repo)}, tool=GIT_DIFF_TOOL_NAME),
+        )
+
+    assert caught.value.code is ErrorCode.E_NOT_FOUND
+    assert caught.value.reason == "not_a_repository"
+    assert delegate.calls == []
+
+
+# ---------------------------------------------------------------------------
+# git_diff: real spawn contract against a private copy of the fixture repo
+# ---------------------------------------------------------------------------
+
+
+def _stage(repo: Path, *paths: str) -> None:
+    """Stage ``paths`` in the test's private copy with the plan's environment."""
+    git = _child_git()
+    completed = subprocess.run(
+        [git, "add", "--", *paths],
+        cwd=str(repo),
+        env=dict(GIT_ENV),
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert completed.returncode == 0, completed.stderr
+
+
+def test_the_diff_real_spawn_uses_the_template_and_safe_popen_surface(
+    fresh_git_repo: Path,
+) -> None:
+    """List argv, ``cwd`` = repo, template env, devnull stdin, ``shell=False``."""
+    executable = _child_git()
+    (fresh_git_repo / "first.txt").write_text("alpha beta gamma\n", encoding="utf-8")
+    popen = RecordingPopen()
+    delegate = BoundedCommandRunner(popen=popen)
+    context = make_context(
+        {"repo_path": str(fresh_git_repo), "path": "first.txt"},
+        roots=(str(fresh_git_repo),),
+        tool=GIT_DIFF_TOOL_NAME,
+    )
+
+    result = GitDiffRunner(delegate).run(make_diff_tool(), context)
+
+    args, kwargs = popen.calls[0]
+    assert args[0] == [*GIT_DIFF_BASE_ARGV, "--", "first.txt"]
+    assert isinstance(args[0], list)
+    assert kwargs["executable"] == executable
+    assert kwargs["shell"] is False
+    assert kwargs["stdin"] is subprocess.DEVNULL
+    assert kwargs["cwd"] == str(fresh_git_repo)
+    assert kwargs["env"] == dict(GIT_ENV)
+    assert kwargs["start_new_session"] is True
+    assert kwargs["close_fds"] is True
+
+    text = cast(str, result.data["text"])
+    assert result.exit_code == 0
+    assert result.truncated is False
+    assert result.data["path"] == "first.txt"
+    assert result.data["staged"] is False
+    assert text.startswith("diff --git a/first.txt b/first.txt")
+    assert "-alpha beta" in text
+    assert "+alpha beta gamma" in text
+    assert "second.txt" not in text, "the path after -- restricts the diff"
+    assert result.data["bytes"] == len(text.encode("utf-8"))
+    assert result.data["lines"] == len(text.splitlines())
+
+
+def test_the_diff_real_spawn_covers_the_staged_and_unstaged_matrix(
+    fresh_git_repo: Path,
+) -> None:
+    """After staging, one argv sees the change and the other sees nothing."""
+    (fresh_git_repo / "first.txt").write_text("alpha beta gamma\n", encoding="utf-8")
+    _stage(fresh_git_repo, "first.txt")
+    delegate = BoundedCommandRunner()
+
+    staged = GitDiffRunner(delegate).run(
+        make_diff_tool(),
+        make_context(
+            {"repo_path": str(fresh_git_repo), "staged": True},
+            roots=(str(fresh_git_repo),),
+            tool=GIT_DIFF_TOOL_NAME,
+        ),
+    )
+    unstaged = GitDiffRunner(delegate).run(
+        make_diff_tool(),
+        make_context(
+            {"repo_path": str(fresh_git_repo)},
+            roots=(str(fresh_git_repo),),
+            tool=GIT_DIFF_TOOL_NAME,
+        ),
+    )
+
+    staged_text = cast(str, staged.data["text"])
+    assert staged.data["staged"] is True
+    assert staged_text.startswith("diff --git a/first.txt b/first.txt")
+    assert "+alpha beta gamma" in staged_text
+    assert "second.txt" not in staged_text
+
+    assert unstaged.data["staged"] is False
+    assert unstaged.data["text"] == "", "the worktree matches the index"
+    assert unstaged.data["lines"] == 0
+    assert unstaged.data["bytes"] == 0
+
+
+def test_the_diff_real_spawn_never_refreshes_the_index(fresh_git_repo: Path) -> None:
+    """On a stat-fresh index, the diff variants never write ``.git/index``.
+
+    ``git_status`` is excluded from the family precisely because status-like
+    operations refresh ``.git/index``. This test is the same proof for
+    ``git_diff`` on the state ``git add``/``git commit`` leave behind: the index
+    metadata (mtime, size, inode) is identical before and after both the staged
+    and the unstaged variant. The fixture is *built*, not copied, because a
+    copied repository carries stat-stale entries and git does refresh (write)
+    the index in that case — a residual risk the module docstring records; this
+    assertion deliberately measures a stat-fresh repository.
+    """
+    (fresh_git_repo / "first.txt").write_text("alpha beta gamma\n", encoding="utf-8")
+    index = fresh_git_repo / ".git" / "index"
+    before_stat = os.lstat(index)
+    before = (before_stat.st_mtime_ns, before_stat.st_size, before_stat.st_ino)
+    delegate = BoundedCommandRunner()
+
+    for arguments in (
+        {"repo_path": str(fresh_git_repo)},
+        {"repo_path": str(fresh_git_repo), "staged": True},
+    ):
+        GitDiffRunner(delegate).run(
+            make_diff_tool(),
+            make_context(arguments, roots=(str(fresh_git_repo),), tool=GIT_DIFF_TOOL_NAME),
+        )
+
+    after_stat = os.lstat(index)
+    assert (after_stat.st_mtime_ns, after_stat.st_size, after_stat.st_ino) == before
+
+
+def test_a_missing_binary_is_e_binary_missing_and_nothing_is_spawned_for_diff(
+    fresh_git_repo: Path,
+) -> None:
+    """Resolution happens before ``Popen``; a missing program is not ENOENT."""
+    popen = RecordingPopen()
+    delegate = BoundedCommandRunner(popen=popen, which=lambda _binary, path=None: None)
+
+    with pytest.raises(ExecutionError) as caught:
+        GitDiffRunner(delegate).run(
+            make_diff_tool(),
+            make_context({"repo_path": str(fresh_git_repo)}, roots=(str(fresh_git_repo),)),
+        )
+
+    assert caught.value.code is ErrorCode.E_BINARY_MISSING
+    assert popen.calls == []
+
+
+# ---------------------------------------------------------------------------
+# CLI routing: git_diff
+# ---------------------------------------------------------------------------
+
+
+def test_the_cli_router_sends_git_diff_to_the_git_runner(tmp_path: Path) -> None:
+    """``CatalogCommandRunner`` parses a diff instead of returning raw stdout."""
+    repo = fake_repo(tmp_path / "repo")
+    delegate = FakeRunner({"stdout": "diff --git\n", "stderr": ""})
+
+    result = CatalogCommandRunner(delegate).run(
+        make_diff_tool(),
+        make_context({"repo_path": str(repo)}, tool=GIT_DIFF_TOOL_NAME),
+    )
+
+    assert isinstance(result, HandlerResult)
+    assert result.data["text"] == "diff --git\n"
+    assert delegate.calls[0][0].argv == GIT_DIFF_BASE_ARGV
+
+
+def test_the_router_keeps_the_log_and_diff_runners_apart(tmp_path: Path) -> None:
+    """The exact tool name selects the parser; the two never borrow each other."""
+    repo = fake_repo(tmp_path / "repo")
+    delegate = FakeRunner({"stdout": GOLDEN_STDOUT, "stderr": ""})
+    router = CatalogCommandRunner(delegate)
+
+    log_result = router.run(
+        make_tool(),
+        make_context({"repo_path": str(repo)}, tool=GIT_LOG_TOOL_NAME),
+    )
+    diff_result = router.run(
+        make_diff_tool(),
+        make_context({"repo_path": str(repo)}, tool=GIT_DIFF_TOOL_NAME),
+    )
+
+    assert isinstance(log_result, HandlerResult)
+    assert isinstance(diff_result, HandlerResult)
+    assert log_result.data["count"] == 3
+    assert diff_result.data["text"] == GOLDEN_STDOUT
+    assert log_result.data["commits"] != diff_result.data["text"]

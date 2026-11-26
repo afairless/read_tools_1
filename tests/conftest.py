@@ -2,14 +2,22 @@
 
 The git family is exercised against a **generated** repository: a checked-in
 ``.git`` directory would be binary fixture noise, and the history has to be
-predictable. :func:`git_repo` therefore builds a three-commit repository in
-``tmp_path`` with an explicit identity and fixed author/committer dates, so two
-runs produce the same hashes and the same subjects in the same order.
+predictable. :func:`build_git_repo` therefore builds a three-commit repository
+with an explicit identity and fixed author/committer dates, so two runs produce
+the same hashes and the same subjects in the same order.
 
-``HOME`` alone supplies no identity, so ``git commit`` would refuse; the
-fixture passes ``-c user.name=… -c user.email=…`` explicitly and keeps global
-and system configuration out of the child environment. A host without ``git``
-skips only the tests that request the fixture.
+``HOME`` alone supplies no identity, so ``git commit`` would refuse; the builder
+passes ``-c user.name=… -c user.email=…`` explicitly and keeps global and system
+configuration out of the child environment. A host without ``git`` skips only
+the tests that request a git fixture.
+
+Two fixtures use the builder. :func:`git_repo` is built once per session for
+read-only tests. :func:`fresh_git_repo` builds a private repository per test,
+which a test may modify; building rather than copying matters, because a copied
+repository carries an index whose stat data no longer matches the copied
+worktree files, and even a read-only ``git diff`` then refreshes (rewrites) the
+index. A freshly built index is stat-fresh, so the read-only assertion is about
+git's behaviour rather than about the copy.
 """
 
 from __future__ import annotations
@@ -39,20 +47,17 @@ GIT_COMMITS: Final[tuple[tuple[str, str, str, str], ...]] = (
 )
 
 
-@pytest.fixture(scope="session")
-def git_repo(tmp_path_factory: pytest.TempPathFactory) -> Path:
-    """Return a generated three-commit repository, or skip without ``git``.
+def build_git_repo(repo: Path) -> Path:
+    """Create the three-commit fixture repository at ``repo`` and return it.
 
-    The repository is built once per session because no test mutates it; every
-    test that needs a private copy asks for ``git_repo`` plus its own
-    ``tmp_path`` and copies it, so a stray write cannot leak between tests.
+    The repository has the commits of :data:`GIT_COMMITS`, an explicit identity
+    and fixed author/committer dates, so its hashes, subjects and order are
+    reproducible. The caller has already checked that ``git`` exists and that
+    ``repo`` does not exist yet.
     """
     git = shutil.which("git")
-    if git is None:
-        pytest.skip("git is not installed; the git tools cannot be exercised")
-
-    repo = tmp_path_factory.mktemp("git-repo") / "repo"
-    repo.mkdir()
+    assert git is not None, "build_git_repo requires git"
+    repo.mkdir(parents=True)
     environment = {
         "PATH": "/usr/bin:/usr/sbin",
         "LC_ALL": "C",
@@ -86,3 +91,33 @@ def git_repo(tmp_path_factory: pytest.TempPathFactory) -> Path:
         assert run("add", "--", name) == 0
         assert run("commit", "--quiet", "--message", subject, date=date) == 0
     return repo
+
+
+def _require_git() -> None:
+    """Skip the requesting test when the host has no ``git``."""
+    if shutil.which("git") is None:
+        pytest.skip("git is not installed; the git tools cannot be exercised")
+
+
+@pytest.fixture(scope="session")
+def git_repo(tmp_path_factory: pytest.TempPathFactory) -> Path:
+    """Return a generated three-commit repository, or skip without ``git``.
+
+    The repository is built once per session because no test mutates it. A test
+    that needs a repository it may modify asks for :func:`fresh_git_repo`
+    instead of copying this one.
+    """
+    _require_git()
+    return build_git_repo(tmp_path_factory.mktemp("git-repo") / "repo")
+
+
+@pytest.fixture()
+def fresh_git_repo(tmp_path: Path) -> Path:
+    """Return a private, freshly built repository a test may modify.
+
+    Building rather than copying keeps the index stat-fresh, so an assertion
+    that ``git diff`` never rewrites the index measures git and not the copy
+    (see the module docstring).
+    """
+    _require_git()
+    return build_git_repo(tmp_path / "repo")

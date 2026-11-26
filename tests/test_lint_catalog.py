@@ -140,7 +140,7 @@ def test_valid_fixture_has_no_violations(name: str) -> None:
 
 def test_default_expected_tool_count_matches_the_shipped_catalog() -> None:
     """The shipped count is enforced unless a caller overrides it."""
-    assert EXPECTED_TOOL_COUNT == 17
+    assert EXPECTED_TOOL_COUNT == 18
 
 
 def test_valid_fixture_is_rejected_at_the_default_tool_count() -> None:
@@ -149,7 +149,7 @@ def test_valid_fixture_is_rejected_at_the_default_tool_count() -> None:
     assert [(violation.code, violation.path) for violation in violations] == [
         ("L_TOOL_COUNT_MISMATCH", "$.tools")
     ]
-    assert "expected 17" in violations[0].message
+    assert "expected 18" in violations[0].message
 
 
 @pytest.mark.parametrize(("name", "expected_count", "code", "path"), NEGATIVE_CASES)
@@ -497,7 +497,7 @@ def test_cli_default_tool_count_matches_the_shipped_catalog(
     status = main([str(FIXTURE_DIR / "valid_minimal.json")])
     captured = capsys.readouterr()
     assert status == 1
-    assert "expected 17" in captured.out
+    assert "expected 18" in captured.out
 
 
 def test_cli_missing_document_returns_usage_error(

@@ -1,4 +1,4 @@
-"""argv-backed git history inspection: ``git_log`` (v1.1 plan §4.1, §6, §7.1).
+"""argv-backed git inspection: ``git_log`` and ``git_diff`` (v1.1 plan §4.1, §4.2, §6, §7.1).
 
 Git is safe to *read* with, but a repository can be made to run programs through
 configuration (``pager``, ``diff.external``, ``diff.<driver>.textconv``,
@@ -32,12 +32,31 @@ Two properties make the template *closed* rather than merely read-only:
 * **The appended argv is fixed-shape.** :func:`render_git_log_argv` appends
   only a module-level token with *our* rendering of a validated integer
   (``--max-count=<n>``) plus one already-validated revision as a single
-  positional element. A renderer that could emit an option token derived from
-  a caller string is not expressible here.
+  positional element. :func:`render_git_diff_argv` appends only the fixed
+  ``--staged`` token and, when the caller supplied one, ``--`` followed by the
+  validated ``repo-relative-path`` — the terminator precedes the only
+  caller-derived element in the whole git family (plan §4.2). A renderer that
+  could emit an option token derived from a caller string is not expressible
+  here.
 
-Before spawning, :class:`GitLogRunner` re-checks that the catalog entry still
-carries the plan's exact base template, binary, environment and ``cwd_slot``; a
-rewritten template is ``E_INTERNAL`` wiring error and the child never starts.
+Before spawning, :class:`GitLogRunner` and :class:`GitDiffRunner` re-check that
+the catalog entry still carries the plan's exact base template, binary,
+environment and ``cwd_slot``; a rewritten template is an ``E_INTERNAL`` wiring
+error and the child never starts.
+
+Index-refresh caveat
+--------------------
+
+``--no-optional-locks`` and ``GIT_OPTIONAL_LOCKS=0`` stop ``git diff`` from
+touching ``.git/index`` **while the index's cached stat data matches the
+worktree**. When an index is stat-stale — a repository copied, restored from a
+backup, or touched outside git — git refreshes it on the next ``git diff`` and
+rewrites the index, and no fixed argv token can prevent that. ``git status`` is
+excluded from the family for the same reason (v1.1 plan §8 T-G4), but ``diff``
+is not immune either: it simply stays silent on a stat-fresh repository, which
+is the state ``git commit``/``git add`` leave behind and the state the read-only
+proof asserts against. The stale-index case belongs in the plan's residual-risk
+list (v1.1 plan §15), not in a claim that the refresh is impossible.
 
 Field and record separators
 ---------------------------
@@ -83,11 +102,23 @@ from read_tools.executor import (
     ExecutionError,
     HandlerResult,
 )
-from read_tools.validate import ValidationError, validate_git_revision
+from read_tools.validate import (
+    ValidationError,
+    validate_git_revision,
+    validate_repo_relative_path,
+)
 
 __all__ = [
     "GIT_BINARY",
     "GIT_CWD_SLOT",
+    "GIT_DIFF_BASE_ARGV",
+    "GIT_DIFF_LIMITS",
+    "GIT_DIFF_PATH_TERMINATOR",
+    "GIT_DIFF_RETURNS",
+    "GIT_DIFF_STAGED_TOKEN",
+    "GIT_DIFF_STDIN",
+    "GIT_DIFF_TOOL",
+    "GIT_DIFF_TOOL_NAME",
     "GIT_ENV",
     "GIT_GLOBAL_ARGV",
     "GIT_LOG_BASE_ARGV",
@@ -103,9 +134,12 @@ __all__ = [
     "GIT_LOG_TOOL",
     "GIT_LOG_TOOL_NAME",
     "GIT_STDIN",
+    "GitDiffRunner",
     "GitLogRunner",
     "parse_git_log",
+    "render_git_diff_argv",
     "render_git_log_argv",
+    "require_git_diff_tool",
     "require_git_log_tool",
 ]
 
@@ -289,6 +323,143 @@ GIT_LOG_TOOL: Final[Mapping[str, Any]] = {
 }
 
 
+# ---------------------------------------------------------------------------
+# git_diff (v1.1 plan §4.2)
+# ---------------------------------------------------------------------------
+
+#: Catalog tool name for the worktree diff.
+GIT_DIFF_TOOL_NAME: Final = "git_diff"
+
+#: The plan §4.2 base template, in order. Like the log template it lists
+#: arguments only and contains no caller value and no write verb.
+GIT_DIFF_BASE_ARGV: Final[tuple[str, ...]] = (
+    *GIT_GLOBAL_ARGV,
+    "diff",
+    "--no-ext-diff",
+    "--no-textconv",
+    "--no-color",
+    "--no-renames",
+)
+
+#: Fixed token appended when ``staged`` is true; never rendered by a caller.
+GIT_DIFF_STAGED_TOKEN: Final = "--staged"
+
+#: Terminator appended before the one caller-derived element of the family.
+GIT_DIFF_PATH_TERMINATOR: Final = "--"
+
+#: ``staged`` default (plan §4.2): compare the worktree against the index.
+GIT_DIFF_DEFAULT_STAGED: Final = False
+
+#: ``stdin`` is a devnull handle; the child can never consume a pipe.
+GIT_DIFF_STDIN: Final = GIT_STDIN
+
+#: Per-tool limits; the same output cap and timeout as ``git_log``.
+GIT_DIFF_LIMITS: Final[Mapping[str, int]] = MappingProxyType(
+    {"max_output_bytes": 262144, "timeout_seconds": 10}
+)
+
+#: Declared ``returns`` schema for the catalog entry. ``path`` is ``null`` when
+#: the caller supplied none (the whole worktree), never an empty string.
+GIT_DIFF_RETURNS: Final[Mapping[str, Any]] = {
+    "type": "object",
+    "description": "Unified diff of one repository worktree or index.",
+    "required": ["repo_path", "staged", "path", "text", "bytes", "lines", "truncated"],
+    "additionalProperties": False,
+    "properties": {
+        "repo_path": {
+            "type": "string",
+            "description": "Validated repository working tree the child ran in.",
+        },
+        "staged": {
+            "type": "boolean",
+            "description": "True when the index was compared against HEAD.",
+        },
+        "path": {
+            "type": ["string", "null"],
+            "description": (
+                "Validated repository-relative path the diff was restricted to, "
+                "or null for the whole worktree."
+            ),
+        },
+        "text": {
+            "type": "string",
+            "description": "Diff text exactly as the sanitised child produced it.",
+        },
+        "bytes": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "Length of text in UTF-8 bytes.",
+        },
+        "lines": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "Number of lines in text.",
+        },
+        "truncated": {
+            "type": "boolean",
+            "description": "True when the output cap stopped the diff.",
+        },
+    },
+}
+
+#: The catalog entry of plan §4.2. The template, environment, parameters and
+#: limits have exactly one definition here (and one copy in ``tools/tools.json``,
+#: which a test asserts is byte-identical).
+GIT_DIFF_TOOL: Final[Mapping[str, Any]] = {
+    "name": GIT_DIFF_TOOL_NAME,
+    "title": "Git worktree diff",
+    "category": "vcs",
+    "read_only": True,
+    "description": (
+        "Shows the unified diff of a local git repository worktree or index with one "
+        "fixed read-only git diff command. Never stages, commits, checks out, or runs a "
+        "hook, pager, external diff program, or text conversion filter."
+    ),
+    "exec": {
+        "kind": "argv",
+        "binary": GIT_BINARY,
+        "argv": list(GIT_DIFF_BASE_ARGV),
+        "cwd_slot": GIT_CWD_SLOT,
+        "env": dict(GIT_ENV),
+        "stdin": GIT_DIFF_STDIN,
+    },
+    "parameters": {
+        "type": "object",
+        "additionalProperties": False,
+        "required": ["repo_path"],
+        "properties": {
+            "repo_path": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 4096,
+                "x-validator": "sandboxed-path",
+                "description": "Repository working tree to inspect. Must not start with '-'.",
+            },
+            "staged": {
+                "type": "boolean",
+                "default": GIT_DIFF_DEFAULT_STAGED,
+                "description": (
+                    "Compare the staged index against HEAD instead of the worktree "
+                    "against the index."
+                ),
+            },
+            "path": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 4096,
+                "x-validator": "repo-relative-path",
+                "description": (
+                    "Repository-relative path to restrict the diff to. Absent means "
+                    "the whole worktree."
+                ),
+            },
+        },
+    },
+    "returns": dict(GIT_DIFF_RETURNS),
+    "limits": dict(GIT_DIFF_LIMITS),
+}
+
+
 def parse_git_log(stdout: str) -> tuple[list[dict[str, str]], int]:
     """Parse tab-separated ``git log`` output into records and an error count.
 
@@ -378,6 +549,63 @@ def require_git_log_tool(tool: CatalogTool) -> None:
         raise ExecutionError(ErrorCode.E_INTERNAL, reason="git_env_mismatch")
 
 
+def render_git_diff_argv(
+    base: Sequence[str],
+    *,
+    staged: bool,
+    path: str | None,
+) -> tuple[str, ...]:
+    """Return ``base`` plus the closed append set of plan §4.2.
+
+    The append set can only emit the fixed ``--staged`` token and, when the
+    caller supplied one, ``--`` followed by the already-validated
+    repository-relative path. The terminator therefore precedes the only
+    caller-derived element in the whole git family, and no caller string can be
+    parsed as an option. Both values are re-checked here so the renderer cannot
+    be used as an argument injector: a rewritten base, a non-boolean
+    ``staged``, or a path that fails ``repo-relative-path`` is refused before
+    anything reaches the child.
+    """
+    if tuple(base) != GIT_DIFF_BASE_ARGV:
+        raise ExecutionError(ErrorCode.E_INTERNAL, reason="argv_template_mismatch")
+    appended: list[str] = []
+    if _checked_staged(staged):
+        appended.append(GIT_DIFF_STAGED_TOKEN)
+    if path is not None:
+        appended.extend((GIT_DIFF_PATH_TERMINATOR, _checked_repo_path(path)))
+    return (*GIT_DIFF_BASE_ARGV, *appended)
+
+
+def require_git_diff_tool(tool: CatalogTool) -> None:
+    """Refuse a tool that no longer carries the plan's fixed read-only template.
+
+    The loader and linter already enforce this shape; re-checking here means a
+    catalog object mutated *after* load still cannot make this runner execute a
+    different program, a different subcommand, or run the child in a directory
+    the caller chose outside ``repo_path`` (v1.1 plan §6, D5).
+    """
+    if tool.name != GIT_DIFF_TOOL_NAME:
+        raise ExecutionError(
+            ErrorCode.E_INTERNAL,
+            reason="git_diff_tool_name_mismatch",
+            detail=tool.name,
+        )
+    if tool.exec_kind != "argv":
+        raise ExecutionError(
+            ErrorCode.E_INTERNAL,
+            reason="git_diff_not_argv",
+            detail=tool.exec_kind,
+        )
+    if tool.binary != GIT_BINARY:
+        raise ExecutionError(ErrorCode.E_INTERNAL, reason="git_binary_mismatch")
+    if tuple(tool.argv) != GIT_DIFF_BASE_ARGV:
+        raise ExecutionError(ErrorCode.E_INTERNAL, reason="git_argv_mismatch")
+    if tool.cwd_slot != GIT_CWD_SLOT:
+        raise ExecutionError(ErrorCode.E_INTERNAL, reason="git_cwd_slot_mismatch")
+    if dict(tool.env) != dict(GIT_ENV):
+        raise ExecutionError(ErrorCode.E_INTERNAL, reason="git_env_mismatch")
+
+
 class GitLogRunner:
     """``CommandRunner`` for ``git_log``: render, spawn once, parse the log.
 
@@ -445,6 +673,80 @@ class GitLogRunner:
             truncated=result.truncated,
             skipped=result.skipped,
             errors=result.errors + parse_errors,
+            bytes_out=result.bytes_out,
+            exit_code=result.exit_code,
+        )
+
+
+class GitDiffRunner:
+    """``CommandRunner`` for ``git_diff``: render, spawn once, return the text.
+
+    The default delegate is :class:`~read_tools.executor.BoundedCommandRunner`,
+    which enforces ``shell=False``, ``stdin=DEVNULL``, the ``cwd_slot``
+    directory, the explicit environment, incremental output caps and the
+    wall-clock timeout.
+
+    Semantics kept outside the generic runner:
+
+    * the base template, binary, environment and ``cwd_slot`` are re-checked
+      before spawning (a mutated catalog is ``E_INTERNAL``);
+    * ``repo_path/.git`` must exist (directory or worktree *file*); otherwise
+      the call is ``E_NOT_FOUND`` ``reason: not_a_repository`` and git never
+      discovers an enclosing repository above the validated path;
+    * the append set is produced by :func:`render_git_diff_argv` only, so the
+      only caller-derived element follows a ``--`` terminator;
+    * the raw ``{"stdout", "stderr"}`` result becomes the declared payload,
+      with ``path`` ``null`` when the caller restricted nothing.
+    """
+
+    __slots__ = ("_delegate",)
+
+    def __init__(self, delegate: CommandRunner | None = None) -> None:
+        """Bind the runner used for the child process."""
+        if delegate is not None and not callable(getattr(delegate, "run", None)):
+            raise TypeError("delegate must provide a callable run()")
+        self._delegate = delegate if delegate is not None else BoundedCommandRunner()
+
+    def run(self, tool: CatalogTool, context: DispatchContext) -> HandlerResult:
+        """Execute one fixed ``git diff`` and return the diff text."""
+        require_git_diff_tool(tool)
+        repo_path = _repo_path_argument(context.arguments)
+        _require_repository(repo_path)
+        staged = _staged_argument(context.arguments)
+        path = _path_argument(context.arguments)
+
+        rendered = replace(
+            tool,
+            argv=render_git_diff_argv(tool.argv, staged=staged, path=path),
+            # Re-install the fixed spawn fields from module constants so a
+            # mutated catalog object cannot change what the child sees.
+            env=dict(GIT_ENV),
+            cwd_slot=GIT_CWD_SLOT,
+            stdin=GIT_STDIN,
+        )
+        raw = self._delegate.run(rendered, context)
+        result = _as_handler_result(raw)
+        data = result.data
+        if not isinstance(data, Mapping):
+            raise ExecutionError(ErrorCode.E_INTERNAL, reason="argv_result_not_mapping")
+        stdout = data.get("stdout")
+        if not isinstance(stdout, str):
+            raise ExecutionError(ErrorCode.E_INTERNAL, reason="argv_stdout_not_string")
+
+        payload: dict[str, object] = {
+            "repo_path": repo_path,
+            "staged": staged,
+            "path": path,
+            "text": stdout,
+            "bytes": len(stdout.encode("utf-8")),
+            "lines": _count_lines(stdout),
+            "truncated": result.truncated,
+        }
+        return HandlerResult(
+            data=payload,
+            truncated=result.truncated,
+            skipped=result.skipped,
+            errors=result.errors,
             bytes_out=result.bytes_out,
             exit_code=result.exit_code,
         )
@@ -524,6 +826,62 @@ def _checked_revision(value: object) -> str:
             reason="revision_invalid",
             detail="revision",
         ) from exc
+
+
+def _staged_argument(arguments: Mapping[str, Any]) -> bool:
+    """Return the caller's ``staged`` flag, or the plan's default."""
+    value = arguments.get("staged")
+    if value is None:
+        return GIT_DIFF_DEFAULT_STAGED
+    return _checked_staged(value)
+
+
+def _checked_staged(value: object) -> bool:
+    """Refuse a non-boolean ``staged`` before it reaches the append set."""
+    if not isinstance(value, bool):
+        raise ExecutionError(
+            ErrorCode.E_INVALID_ARGUMENT,
+            reason="argument_not_boolean",
+            detail="staged",
+        )
+    return value
+
+
+def _path_argument(arguments: Mapping[str, Any]) -> str | None:
+    """Return the validated repository-relative path, or ``None``."""
+    value = arguments.get("path")
+    if value is None:
+        return None
+    return _checked_repo_path(value)
+
+
+def _checked_repo_path(value: object) -> str:
+    """Re-run the ``repo-relative-path`` validator on a value about to be appended.
+
+    The dispatch pipeline already validated ``path``; this is defence in depth
+    for a context mutated after validation. It is what makes an absolute path,
+    a ``..``/``.`` segment, a glob character, a control character and a
+    leading-dash segment impossible after ``--`` rather than merely unlikely.
+    """
+    if not isinstance(value, str) or not value:
+        raise ExecutionError(
+            ErrorCode.E_INVALID_ARGUMENT,
+            reason="path_missing",
+            detail="path",
+        )
+    try:
+        return validate_repo_relative_path(value)
+    except ValidationError as exc:
+        raise ExecutionError(
+            ErrorCode.E_INVALID_ARGUMENT,
+            reason="path_invalid",
+            detail="path",
+        ) from exc
+
+
+def _count_lines(text: str) -> int:
+    """Count the lines of a diff, with an empty document as zero lines."""
+    return len(text.splitlines())
 
 
 def _as_handler_result(raw: HandlerResult | Mapping[str, Any]) -> HandlerResult:

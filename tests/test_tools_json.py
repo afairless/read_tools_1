@@ -36,7 +36,12 @@ from typing import Any
 import pytest
 from jsonschema import Draft202012Validator
 
-from read_tools.argv.git import GIT_LOG_TOOL, GIT_LOG_TOOL_NAME
+from read_tools.argv.git import (
+    GIT_DIFF_TOOL,
+    GIT_DIFF_TOOL_NAME,
+    GIT_LOG_TOOL,
+    GIT_LOG_TOOL_NAME,
+)
 from read_tools.argv.packages import PACKAGE_LIST_TOOL, PACKAGE_LIST_TOOL_NAME
 from read_tools.argv.services import SERVICE_STATUS_TOOL, SERVICE_STATUS_TOOL_NAME
 from read_tools.catalog import EXPECTED_TOOL_COUNT, Catalog, load_catalog
@@ -74,6 +79,7 @@ EXPECTED_TOOL_NAMES = (
     "list_processes",
     # Family 5 -- version control (v1.1 plan section 2.2)
     GIT_LOG_TOOL_NAME,
+    GIT_DIFF_TOOL_NAME,
 )
 
 #: The only argv tools of the shipped document, and the binaries they may run.
@@ -81,6 +87,7 @@ EXPECTED_ARGV_TOOLS = {
     SERVICE_STATUS_TOOL_NAME: "systemctl",
     PACKAGE_LIST_TOOL_NAME: "dpkg-query",
     GIT_LOG_TOOL_NAME: "git",
+    GIT_DIFF_TOOL_NAME: "git",
 }
 
 #: Plan section 5.3's allowlist plus the v1.1 git entry; a bare name, never a path.
@@ -223,8 +230,8 @@ def test_catalog_loads_through_the_loader(catalog: Catalog) -> None:
 
 def test_exactly_the_expected_number_of_tools(catalog: Catalog) -> None:
     """The count is part of the contract, not an accident of the file."""
-    assert EXPECTED_TOOL_COUNT == 17
-    assert len(catalog.tools) == 17
+    assert EXPECTED_TOOL_COUNT == 18
+    assert len(catalog.tools) == 18
     assert len(catalog.tool_names) == len(set(catalog.tool_names))
 
 
@@ -255,18 +262,28 @@ def test_no_forbidden_parameter_names(document: dict[str, Any]) -> None:
             assert FORBIDDEN_PARAMETER_NAME.match(name) is None, f"{raw['name']}.{name}"
 
 
-def test_path_parameters_use_the_sandboxed_path_validator(
+def test_path_parameters_use_a_named_filesystem_validator(
     document: dict[str, Any],
 ) -> None:
-    """Every path-shaped parameter is gated by the same named validator."""
+    """Every path-shaped parameter is gated by a named filesystem validator.
+
+    ``repo_path``/``root`` are absolute filesystem paths and must keep the
+    ``sandboxed-path`` policy walk. A ``path`` parameter is the same thing for
+    the v1 tools, but the v1.1 git family takes a *repository-relative* path
+    (plan §3.2), which is validated against the repository root instead. Only
+    the name ``path`` may use that second validator, so the rule stays exact.
+    """
     path_parameters = {"path", "root", "repo_path"}
     for raw in tools(document):
         properties = raw["parameters"]["properties"]
         for name, subschema in properties.items():
-            if name in path_parameters:
-                assert subschema.get("x-validator") == "sandboxed-path", (
-                    f"{raw['name']}.{name} must be sandboxed-path validated"
-                )
+            if name not in path_parameters:
+                continue
+            validator = subschema.get("x-validator")
+            allowed = {"sandboxed-path"}
+            if name == "path":
+                allowed.add("repo-relative-path")
+            assert validator in allowed, f"{raw['name']}.{name} must be {sorted(allowed)}"
 
 
 def test_no_duplicate_json_keys() -> None:
@@ -327,6 +344,7 @@ def test_argv_entries_match_their_canonical_modules(document: dict[str, Any]) ->
         SERVICE_STATUS_TOOL_NAME: SERVICE_STATUS_TOOL,
         PACKAGE_LIST_TOOL_NAME: PACKAGE_LIST_TOOL,
         GIT_LOG_TOOL_NAME: GIT_LOG_TOOL,
+        GIT_DIFF_TOOL_NAME: GIT_DIFF_TOOL,
     }
     for name, expected in canonical.items():
         shipped = tool_named(document, name)
@@ -499,7 +517,7 @@ def test_every_tool_declares_a_valid_returns_contract(document: dict[str, Any]) 
 def test_openai_projection_has_one_function_per_tool(catalog: Catalog) -> None:
     """The model payload names every capability and leaks no exec detail."""
     projected = catalog.to_openai_tools()
-    assert len(projected) == 17
+    assert len(projected) == 18
     assert [entry["function"]["name"] for entry in projected] == list(EXPECTED_TOOL_NAMES)
     for entry in projected:
         assert set(entry) == {"type", "function"}
