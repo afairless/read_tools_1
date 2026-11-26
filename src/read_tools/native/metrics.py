@@ -1,8 +1,8 @@
 """Native system-metrics handlers (plan section 6, family 4).
 
-Row 20 implements ``disk_usage`` and contributes it to :data:`HANDLERS`. Later
-rows add ``memory_usage``/``load_average`` (row 21) and ``list_processes`` (row
-22) to this module.
+Row 20 implements ``disk_usage``; row 21 adds ``memory_usage`` and
+``load_average``. All three contribute to :data:`HANDLERS`. A later row adds
+``list_processes`` (row 22) to this module.
 
 ``disk_usage`` answers "how much space is left here?" with :func:`os.statvfs`
 and never spawns ``df`` (plan section 6): a child process would need an
@@ -26,6 +26,28 @@ that reports ``0`` there (the field exists but the filesystem left it unset) is
 read through ``f_bsize`` instead, so a zero cannot turn a real filesystem into a
 0-byte answer.
 
+``memory_usage`` answers "how much memory is in use?" by parsing
+``/proc/meminfo`` in process — never ``free`` (plan section 6, principle P1).
+The handler tracks the same seven fields the plan names (``MemTotal``,
+``MemAvailable``, ``MemFree``, ``SwapTotal``, ``SwapFree``, ``Cached``,
+``Buffers``), converts the kernel's kibibyte values to bytes with
+:data:`KIB_BYTES`, and derives percentages **by us** at the output stage. Used
+memory is ``total - available``: ``MemAvailable`` is the kernel's estimate of
+what a new workload can claim (reclaimable cache included), so it is the
+honest complement of used, while ``MemFree`` is reported separately. Swap used
+is ``swap_total - swap_free``. A meminfo document that is missing a named
+field, repeats one, carries a non-numeric value or a non-``kB`` unit, or
+reports a component larger than its total is ``E_PARSE_FAILED`` rather than a
+plausible-looking number.
+
+``load_average`` answers "how busy is the machine?" with
+:func:`os.getloadavg` plus the uptime and boot time recorded in
+``/proc/uptime`` and ``/proc/stat`` — never ``uptime`` (plan section 6). The
+two procfs reads are bounded by ``max_input_bytes`` and the cooperative
+deadline, and a missing ``/proc`` is ``E_UNSUPPORTED_PLATFORM`` because the
+fixed path is not caller-controlled. ``btime`` is the raw boot epoch in
+seconds; no timezone conversion is applied, so the value is reproducible.
+
 The human-readable strings (``total_human`` and friends) are computed **by us**,
 not asked of a binary: binary units, one decimal above 1024 bytes. Formatting is
 deterministic and locale-independent, so the same filesystem state always
@@ -46,8 +68,11 @@ cooperative deadline is checked before the probe and bounds nothing inside it.
 
 from __future__ import annotations
 
+import errno
 import json
+import math
 import os
+import stat
 from collections.abc import Mapping
 from typing import Final
 
@@ -57,19 +82,55 @@ from read_tools.policy import PathRefused
 from read_tools.registry import Handler
 
 __all__ = [
+    "DEFAULT_MAX_INPUT_BYTES",
     "DEFAULT_MAX_OUTPUT_BYTES",
     "DISK_USAGE_HANDLER_ID",
     "HANDLERS",
+    "KIB_BYTES",
+    "LOAD_AVERAGE_HANDLER_ID",
+    "MEMINFO_FIELDS",
+    "MEMORY_USAGE_HANDLER_ID",
+    "PROC_ROOT",
     "disk_usage",
     "human_bytes",
+    "load_average",
+    "memory_usage",
 ]
 
-#: Logical handler id of the catalog's disk tool (plan section 5.1: a logical
-#: identifier, never an import path).
+#: Logical handler ids of the catalog's metrics tools (plan section 5.1: a
+#: logical identifier, never an import path).
 DISK_USAGE_HANDLER_ID: Final = "system.disk_usage"
+MEMORY_USAGE_HANDLER_ID: Final = "system.memory_usage"
+LOAD_AVERAGE_HANDLER_ID: Final = "system.load_average"
 
 #: Fallback used when a context carries no merged ``max_output_bytes`` limit.
 DEFAULT_MAX_OUTPUT_BYTES: Final = 262144
+
+#: Fallback used when a context carries no merged ``max_input_bytes`` limit.
+DEFAULT_MAX_INPUT_BYTES: Final = 1048576
+
+#: Procfs is a fixed, caller-independent source. Tests monkeypatch this to a
+#: fixture directory so every parsing branch runs against recorded bytes.
+PROC_ROOT: Final = "/proc"
+
+#: ``/proc/meminfo`` reports these in kibibytes; one unit is 1024 bytes.
+KIB_BYTES: Final = 1024
+
+#: The closed set of meminfo fields the plan names (section 6, family 4).
+MEMINFO_FIELDS: Final[tuple[str, ...]] = (
+    "MemTotal",
+    "MemAvailable",
+    "MemFree",
+    "SwapTotal",
+    "SwapFree",
+    "Cached",
+    "Buffers",
+)
+
+_MEMINFO_FILE: Final = "meminfo"
+_UPTIME_FILE: Final = "uptime"
+_STAT_FILE: Final = "stat"
+_PROC_CHUNK_BYTES: Final = 65536
 
 #: Binary unit ladder for the human-readable strings. ``B`` is exact; the rest
 #: are scaled by 1024 and printed with one decimal.
@@ -133,6 +194,106 @@ def disk_usage(context: DispatchContext) -> HandlerResult:
     )
 
 
+def memory_usage(context: DispatchContext) -> HandlerResult:
+    """Return memory and swap totals from ``/proc/meminfo`` in bytes.
+
+    The tool takes no parameters (plan section 6, family 4), so the only input
+    is the fixed procfs path. Values are converted from the kernel's kibibytes
+    with :data:`KIB_BYTES`; percentages are derived here, not asked of a
+    binary. Used memory is ``total - available`` and swap used is
+    ``swap_total - swap_free``; see the module docstring for why available is
+    the complement of used rather than free.
+
+    A malformed or incomplete meminfo document raises ``E_PARSE_FAILED``; a
+    missing procfs is ``E_UNSUPPORTED_PLATFORM``. Nothing is written and no
+    child process is created.
+    """
+    _check_deadline(context.deadline)
+    values = _parse_meminfo(_read_proc_text(_MEMINFO_FILE, context))
+    _check_deadline(context.deadline)
+
+    total_bytes = values["MemTotal"] * KIB_BYTES
+    available_bytes = values["MemAvailable"] * KIB_BYTES
+    free_bytes = values["MemFree"] * KIB_BYTES
+    swap_total_bytes = values["SwapTotal"] * KIB_BYTES
+    swap_free_bytes = values["SwapFree"] * KIB_BYTES
+    if available_bytes > total_bytes or free_bytes > total_bytes:
+        raise ExecutionError(ErrorCode.E_PARSE_FAILED, reason="inconsistent_meminfo")
+    if swap_free_bytes > swap_total_bytes:
+        raise ExecutionError(ErrorCode.E_PARSE_FAILED, reason="inconsistent_meminfo")
+    used_bytes = total_bytes - available_bytes
+    swap_used_bytes = swap_total_bytes - swap_free_bytes
+
+    data: dict[str, object] = {
+        "total_bytes": total_bytes,
+        "used_bytes": used_bytes,
+        "available_bytes": available_bytes,
+        "free_bytes": free_bytes,
+        "used_percent": _percent(used_bytes, total_bytes),
+        "available_percent": _percent(available_bytes, total_bytes),
+        "free_percent": _percent(free_bytes, total_bytes),
+        "swap_total_bytes": swap_total_bytes,
+        "swap_used_bytes": swap_used_bytes,
+        "swap_free_bytes": swap_free_bytes,
+        "swap_used_percent": _percent(swap_used_bytes, swap_total_bytes),
+        "cached_bytes": values["Cached"] * KIB_BYTES,
+        "buffers_bytes": values["Buffers"] * KIB_BYTES,
+    }
+    return HandlerResult(
+        data=data,
+        bytes_out=_encoded_size(
+            data,
+            max_output_bytes=_positive_limit(
+                context.limits, "max_output_bytes", DEFAULT_MAX_OUTPUT_BYTES
+            ),
+        ),
+    )
+
+
+def load_average(context: DispatchContext) -> HandlerResult:
+    """Return the three load averages, uptime and boot time.
+
+    ``os.getloadavg`` supplies the 1/5/15-minute averages. Uptime is the first
+    field of ``/proc/uptime`` and ``btime`` is the boot epoch from
+    ``/proc/stat``. Both procfs files are read through the same bounded helper
+    as ``/proc/meminfo``; no binary is spawned and ``/proc`` is never written.
+
+    A host without a usable load average is ``E_UNSUPPORTED_PLATFORM``, and a
+    malformed uptime/stat file is ``E_PARSE_FAILED``. The cooperative deadline
+    is checked before the syscall and between procfs reads.
+    """
+    _check_deadline(context.deadline)
+    try:
+        averages = os.getloadavg()
+    except OSError:
+        raise ExecutionError(
+            ErrorCode.E_UNSUPPORTED_PLATFORM, reason="load_average_unavailable"
+        ) from None
+    if len(averages) != 3 or any(not math.isfinite(value) or value < 0 for value in averages):
+        raise ExecutionError(ErrorCode.E_UNSUPPORTED_PLATFORM, reason="load_average_unavailable")
+    _check_deadline(context.deadline)
+    uptime_seconds = _parse_uptime(_read_proc_text(_UPTIME_FILE, context))
+    _check_deadline(context.deadline)
+    btime = _parse_btime(_read_proc_text(_STAT_FILE, context))
+
+    data: dict[str, object] = {
+        "load1": float(averages[0]),
+        "load5": float(averages[1]),
+        "load15": float(averages[2]),
+        "uptime_seconds": uptime_seconds,
+        "btime": btime,
+    }
+    return HandlerResult(
+        data=data,
+        bytes_out=_encoded_size(
+            data,
+            max_output_bytes=_positive_limit(
+                context.limits, "max_output_bytes", DEFAULT_MAX_OUTPUT_BYTES
+            ),
+        ),
+    )
+
+
 def human_bytes(count: int) -> str:
     """Format a non-negative byte count with binary units.
 
@@ -153,6 +314,152 @@ def human_bytes(count: int) -> str:
             return f"{value:.1f} {unit}"
     value /= 1024.0
     return f"{value:.1f} {_UNITS[-1]}"
+
+
+# ---------------------------------------------------------------------------
+# Procfs reading and parsing
+# ---------------------------------------------------------------------------
+
+
+def _read_proc_text(name: str, context: DispatchContext) -> str:
+    """Read one fixed procfs file, bounded and symlink-safe.
+
+    ``O_NOFOLLOW`` refuses a procfs entry replaced by a symlink and
+    ``fstat`` refuses a non-regular file before any content is returned. The
+    read is chunked, honours ``max_input_bytes`` and checks the cooperative
+    deadline between chunks; a file that needs more than the cap is
+    ``E_TOO_LARGE`` because a truncated procfs document cannot be parsed
+    honestly. A missing ``/proc`` is ``E_UNSUPPORTED_PLATFORM`` since the path
+    is not caller-controlled.
+    """
+    path = os.path.join(PROC_ROOT, name)
+    max_input_bytes = _positive_limit(context.limits, "max_input_bytes", DEFAULT_MAX_INPUT_BYTES)
+    flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK
+    try:
+        fd = os.open(path, flags)
+    except FileNotFoundError:
+        raise ExecutionError(
+            ErrorCode.E_UNSUPPORTED_PLATFORM, reason="procfs_unavailable", detail=name
+        ) from None
+    except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            raise ExecutionError(
+                ErrorCode.E_PATH_REFUSED, reason="symlink_component", detail=name
+            ) from None
+        raise
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode):
+            raise ExecutionError(
+                ErrorCode.E_NOT_REGULAR_FILE, reason="not_regular_file", detail=name
+            )
+        chunks: list[bytes] = []
+        bytes_read = 0
+        while True:
+            _check_deadline(context.deadline)
+            remaining = max_input_bytes - bytes_read
+            if remaining <= 0:
+                if os.read(fd, 1):
+                    raise ExecutionError(
+                        ErrorCode.E_TOO_LARGE,
+                        reason="input_cap_exceeded",
+                        detail=name,
+                    )
+                break
+            chunk = os.read(fd, min(_PROC_CHUNK_BYTES, remaining))
+            if not chunk:
+                break
+            chunks.append(chunk)
+            bytes_read += len(chunk)
+        return b"".join(chunks).decode("utf-8", errors="replace")
+    finally:
+        os.close(fd)
+
+
+def _parse_meminfo(text: str) -> dict[str, int]:
+    """Parse the seven named ``/proc/meminfo`` fields, in kibibytes.
+
+    Unrelated meminfo fields are ignored; the named ones must appear exactly
+    once with a non-negative integer value and, when a unit is present, ``kB``.
+    A missing field is a parse failure, not a zero, so an incomplete document
+    cannot silently report more free memory than the host has.
+    """
+    values: dict[str, int] = {}
+    for line in text.splitlines():
+        stripped = line.strip()
+        if not stripped or ":" not in stripped:
+            continue
+        key, _, remainder = stripped.partition(":")
+        key = key.strip()
+        if key not in MEMINFO_FIELDS:
+            continue
+        tokens = remainder.split()
+        if not tokens:
+            raise ExecutionError(
+                ErrorCode.E_PARSE_FAILED, reason="invalid_meminfo_value", detail=key
+            )
+        if key in values:
+            raise ExecutionError(
+                ErrorCode.E_PARSE_FAILED, reason="duplicate_meminfo_field", detail=key
+            )
+        amount = _nonnegative_int(tokens[0])
+        if amount is None:
+            raise ExecutionError(
+                ErrorCode.E_PARSE_FAILED, reason="invalid_meminfo_value", detail=key
+            )
+        if len(tokens) > 1 and tokens[1] != "kB":
+            raise ExecutionError(
+                ErrorCode.E_PARSE_FAILED, reason="unexpected_meminfo_unit", detail=key
+            )
+        values[key] = amount
+    missing = [field for field in MEMINFO_FIELDS if field not in values]
+    if missing:
+        raise ExecutionError(
+            ErrorCode.E_PARSE_FAILED,
+            reason="missing_meminfo_field",
+            details={"missing": missing},
+        )
+    return values
+
+
+def _parse_uptime(text: str) -> float:
+    """Return the first field of ``/proc/uptime`` as finite non-negative seconds."""
+    tokens = text.split()
+    if not tokens:
+        raise ExecutionError(ErrorCode.E_PARSE_FAILED, reason="invalid_uptime")
+    try:
+        value = float(tokens[0])
+    except ValueError:
+        raise ExecutionError(ErrorCode.E_PARSE_FAILED, reason="invalid_uptime") from None
+    if not math.isfinite(value) or value < 0:
+        raise ExecutionError(ErrorCode.E_PARSE_FAILED, reason="invalid_uptime")
+    return value
+
+
+def _parse_btime(text: str) -> int:
+    """Return the ``btime`` epoch from ``/proc/stat``."""
+    for line in text.splitlines():
+        parts = line.split()
+        if len(parts) >= 2 and parts[0] == "btime":
+            value = _nonnegative_int(parts[1])
+            if value is None:
+                raise ExecutionError(ErrorCode.E_PARSE_FAILED, reason="invalid_btime")
+            return value
+    raise ExecutionError(ErrorCode.E_PARSE_FAILED, reason="missing_btime")
+
+
+def _nonnegative_int(token: str) -> int | None:
+    """Parse an ASCII digit string, or return ``None`` for anything else."""
+    if not token.isascii() or not token.isdigit():
+        return None
+    return int(token, 10)
+
+
+def _percent(part: int, whole: int) -> float:
+    """Return ``part`` as a percentage of ``whole``, one decimal, bounded."""
+    if whole <= 0:
+        return 0.0
+    return round(part * 100.0 / whole, 1)
 
 
 # ---------------------------------------------------------------------------
@@ -246,4 +553,6 @@ def _encoded_size(payload: Mapping[str, object], *, max_output_bytes: int) -> in
 #: registers the mapping with a ``HandlerRegistry``.
 HANDLERS: Final[Mapping[str, Handler]] = {
     DISK_USAGE_HANDLER_ID: disk_usage,
+    MEMORY_USAGE_HANDLER_ID: memory_usage,
+    LOAD_AVERAGE_HANDLER_ID: load_average,
 }

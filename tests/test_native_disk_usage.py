@@ -48,6 +48,8 @@ from read_tools.native.metrics import (
     DEFAULT_MAX_OUTPUT_BYTES,
     DISK_USAGE_HANDLER_ID,
     HANDLERS,
+    LOAD_AVERAGE_HANDLER_ID,
+    MEMORY_USAGE_HANDLER_ID,
     disk_usage,
     human_bytes,
 )
@@ -263,9 +265,13 @@ def root(tmp_path: Path) -> Path:
 
 
 def test_handler_id_and_mapping_are_the_catalog_contract() -> None:
-    """The logical id is dotted and the module exports exactly that handler."""
+    """The logical id is dotted and the module exports the metrics handlers."""
     assert DISK_USAGE_HANDLER_ID == "system.disk_usage"
-    assert set(HANDLERS) == {DISK_USAGE_HANDLER_ID}
+    assert set(HANDLERS) == {
+        DISK_USAGE_HANDLER_ID,
+        MEMORY_USAGE_HANDLER_ID,
+        LOAD_AVERAGE_HANDLER_ID,
+    }
     assert HANDLERS[DISK_USAGE_HANDLER_ID] is disk_usage
 
 
