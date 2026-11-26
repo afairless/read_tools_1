@@ -1,8 +1,10 @@
 """Parameter validators — the semantic half of the dispatch contract (plan §7.2).
 
 The executor's structural pass (plan §7.1 step 3) checks JSON Schema shape; this
-module implements the seven named validators that the schema can only *name*
+module implements the named validators that the schema can only *name*
 (``x-validator``) and the per-parameter chain that invokes exactly one of them.
+The v1.1 extension adds ``git-revision`` and ``repo-relative-path`` (plan §3.2)
+next to the original seven.
 
 Chain invariant: the value a handler or an argv slot receives is the value this
 module returned, and no validator coerces, expands, or rewrites it. Only
@@ -47,7 +49,9 @@ from read_tools.policy import (
 
 __all__ = [
     "MAX_ENV_NAME_LENGTH",
+    "MAX_GIT_REVISION_LENGTH",
     "MAX_QUERY_LENGTH",
+    "MAX_REPO_RELATIVE_PATH_LENGTH",
     "MAX_SYSTEMD_UNIT_LENGTH",
     "VALIDATOR_NAMES",
     "ValidationError",
@@ -56,9 +60,11 @@ __all__ = [
     "validate_bounded_int",
     "validate_enum_token",
     "validate_env_name",
+    "validate_git_revision",
     "validate_glob_pattern",
     "validate_parameter",
     "validate_query_string",
+    "validate_repo_relative_path",
     "validate_sandboxed_path",
     "validate_systemd_unit_name",
 ]
@@ -72,12 +78,73 @@ MAX_SYSTEMD_UNIT_LENGTH: Final = 128
 #: Plan §7.2: ``env-name`` length cap.
 MAX_ENV_NAME_LENGTH: Final = 128
 
+#: Plan §3.2 (v1.1): ``git-revision`` length cap.
+MAX_GIT_REVISION_LENGTH: Final = 128
+
+#: Plan §3.2 (v1.1): ``repo-relative-path`` length cap, the v1 path cap.
+MAX_REPO_RELATIVE_PATH_LENGTH: Final = 4096
+
 _SYSTEMD_UNIT_RE: Final = re.compile(r"[A-Za-z0-9@._:-]{1,128}")
 _ENV_NAME_RE: Final = re.compile(r"[A-Za-z_][A-Za-z0-9_]{0,127}")
 
+#: Plan §3.2: the closed ``git-revision`` character set. ``:`` is absent so
+#: ``HEAD:/etc/passwd``-style path syntax cannot be expressed.
+_GIT_REVISION_RE: Final = re.compile(r"[A-Za-z0-9._~^@/-]+")
+
+#: Plan §3.2: a revision must start with an alphanumeric or ``_``. ``@`` is
+#: admitted as well: the same section's acceptance list names the git alias
+#: ``@`` for ``HEAD``, which the summary regex ``^[A-Za-z0-9_]`` omits. The
+#: stated intent is that no value may start with ``-``, ``.`` or ``~``.
+_GIT_REVISION_START_RE: Final = re.compile(r"[A-Za-z0-9_@]")
+
+#: Plan §3.2: characters that make a repo path a pathspec glob.
+_REPO_PATH_GLOB_CHARS: Final = frozenset("*?[]")
+
+
+#: Audit-reason vocabulary for ``git-revision`` (plan §3.2).
+_GIT_REVISION_REASONS: Final[frozenset[str]] = frozenset(
+    {
+        "not_a_string",
+        "empty",
+        "too_long",
+        "control_character",
+        "whitespace",
+        "leading_dash",
+        "leading_dot",
+        "leading_tilde",
+        "invalid_character",
+        "invalid_start",
+        "parent_segment",
+        "duplicate_slash",
+        "trailing_slash",
+        "lock_suffix",
+    }
+)
+
+#: Audit-reason vocabulary for ``repo-relative-path`` (plan §3.2).
+_REPO_RELATIVE_PATH_REASONS: Final[frozenset[str]] = frozenset(
+    {
+        "not_a_string",
+        "empty",
+        "too_long",
+        "control_character",
+        "whitespace",
+        "absolute_path",
+        "leading_dash",
+        "leading_dot",
+        "leading_tilde",
+        "backslash",
+        "glob_character",
+        "empty_segment",
+        "parent_segment",
+        "current_segment",
+        "leading_dash_segment",
+    }
+)
+
 
 class ValidatorName(StrEnum):
-    """The seven validator names of plan §7.2, exactly as the catalog spells them."""
+    """The declared validator names, exactly as the catalog spells them."""
 
     SANDBOXED_PATH = "sandboxed-path"
     GLOB_PATTERN = "glob-pattern"
@@ -86,6 +153,8 @@ class ValidatorName(StrEnum):
     BOUNDED_INT = "bounded-int"
     QUERY_STRING = "query-string"
     ENUM_TOKEN = "enum-token"
+    GIT_REVISION = "git-revision"
+    REPO_RELATIVE_PATH = "repo-relative-path"
 
 
 #: Closed set used by the catalog loader (row 8) to reject unimplemented names.
@@ -120,7 +189,7 @@ class ValidationError(ValueError):
 
 
 def is_implemented_validator(name: str) -> bool:
-    """Return whether ``name`` is one of the plan's seven validators."""
+    """Return whether ``name`` is one of the declared validators."""
     return name in VALIDATOR_NAMES
 
 
@@ -177,6 +246,10 @@ def validate_parameter(
         )
     if name is ValidatorName.QUERY_STRING:
         return validate_query_string(value, parameter=parameter)
+    if name is ValidatorName.GIT_REVISION:
+        return validate_git_revision(value, parameter=parameter)
+    if name is ValidatorName.REPO_RELATIVE_PATH:
+        return validate_repo_relative_path(value, parameter=parameter)
     return validate_enum_token(value, enum, parameter=parameter)
 
 
@@ -377,6 +450,98 @@ def validate_query_string(value: object, *, parameter: str = "query") -> str:
 
 
 # ---------------------------------------------------------------------------
+# git-revision (v1.1, plan §3.2)
+# ---------------------------------------------------------------------------
+
+_V1_1_LEADING_REASONS: Final = {
+    "-": "leading_dash",
+    ".": "leading_dot",
+    "~": "leading_tilde",
+}
+
+
+def validate_git_revision(value: object, *, parameter: str = "revision") -> str:
+    """Validate a git revision token against plan §3.2.
+
+    Accepted shape: 1…128 characters from ``[A-Za-z0-9._~^@/-]``, starting
+    with ``[A-Za-z0-9_@]`` (the plan lists ``@`` among the accepted aliases),
+    with no ``..``, ``//``, ``:``, trailing ``/`` or ``.lock`` suffix. ``:`` is
+    excluded on purpose so ``HEAD:path`` object syntax cannot be expressed, and
+    ``..`` so revision ranges cannot. The value is a single positional argument
+    after ``--``; it is never parsed as a flag and never reaches a shell.
+    """
+    text = _require_string(value, ValidatorName.GIT_REVISION, parameter)
+    if not text:
+        raise _reason(ValidatorName.GIT_REVISION, parameter, "empty")
+    if len(text) > MAX_GIT_REVISION_LENGTH:
+        raise _reason(ValidatorName.GIT_REVISION, parameter, "too_long")
+    if _has_control(text):
+        raise _reason(ValidatorName.GIT_REVISION, parameter, "control_character")
+    if any(char.isspace() for char in text):
+        raise _reason(ValidatorName.GIT_REVISION, parameter, "whitespace")
+    leading = _V1_1_LEADING_REASONS.get(text[0])
+    if leading is not None:
+        raise _reason(ValidatorName.GIT_REVISION, parameter, leading)
+    if _GIT_REVISION_RE.fullmatch(text) is None:
+        raise _reason(ValidatorName.GIT_REVISION, parameter, "invalid_character")
+    if _GIT_REVISION_START_RE.fullmatch(text[0]) is None:
+        raise _reason(ValidatorName.GIT_REVISION, parameter, "invalid_start")
+    if ".." in text:
+        raise _reason(ValidatorName.GIT_REVISION, parameter, "parent_segment")
+    if "//" in text:
+        raise _reason(ValidatorName.GIT_REVISION, parameter, "duplicate_slash")
+    if text.endswith("/"):
+        raise _reason(ValidatorName.GIT_REVISION, parameter, "trailing_slash")
+    if text.endswith(".lock"):
+        raise _reason(ValidatorName.GIT_REVISION, parameter, "lock_suffix")
+    return text
+
+
+# ---------------------------------------------------------------------------
+# repo-relative-path (v1.1, plan §3.2)
+# ---------------------------------------------------------------------------
+
+
+def validate_repo_relative_path(value: object, *, parameter: str = "path") -> str:
+    """Validate a repository-relative path against plan §3.2.
+
+    Accepted shape: 1…4096 characters, relative to the repository root, with
+    no empty, ``.`` or ``..`` segment, no backslash, no control character or
+    whitespace, no pathspec glob character (``* ? [ ]``), and no segment that
+    starts with ``-``. The value is rendered after ``--`` by the argv runner;
+    the validator never touches the filesystem.
+    """
+    text = _require_string(value, ValidatorName.REPO_RELATIVE_PATH, parameter)
+    if not text:
+        raise _reason(ValidatorName.REPO_RELATIVE_PATH, parameter, "empty")
+    if len(text) > MAX_REPO_RELATIVE_PATH_LENGTH:
+        raise _reason(ValidatorName.REPO_RELATIVE_PATH, parameter, "too_long")
+    if _has_control(text):
+        raise _reason(ValidatorName.REPO_RELATIVE_PATH, parameter, "control_character")
+    if any(char.isspace() for char in text):
+        raise _reason(ValidatorName.REPO_RELATIVE_PATH, parameter, "whitespace")
+    if text.startswith("/"):
+        raise _reason(ValidatorName.REPO_RELATIVE_PATH, parameter, "absolute_path")
+    leading = _V1_1_LEADING_REASONS.get(text[0])
+    if leading is not None:
+        raise _reason(ValidatorName.REPO_RELATIVE_PATH, parameter, leading)
+    if "\\" in text:
+        raise _reason(ValidatorName.REPO_RELATIVE_PATH, parameter, "backslash")
+    if any(char in _REPO_PATH_GLOB_CHARS for char in text):
+        raise _reason(ValidatorName.REPO_RELATIVE_PATH, parameter, "glob_character")
+    segments = text.split("/")
+    if any(segment == "" for segment in segments):
+        raise _reason(ValidatorName.REPO_RELATIVE_PATH, parameter, "empty_segment")
+    if any(segment == ".." for segment in segments):
+        raise _reason(ValidatorName.REPO_RELATIVE_PATH, parameter, "parent_segment")
+    if any(segment == "." for segment in segments):
+        raise _reason(ValidatorName.REPO_RELATIVE_PATH, parameter, "current_segment")
+    if any(segment.startswith("-") for segment in segments):
+        raise _reason(ValidatorName.REPO_RELATIVE_PATH, parameter, "leading_dash_segment")
+    return text
+
+
+# ---------------------------------------------------------------------------
 # enum-token
 # ---------------------------------------------------------------------------
 
@@ -401,6 +566,22 @@ def validate_enum_token(
 # ---------------------------------------------------------------------------
 # Shared gates
 # ---------------------------------------------------------------------------
+
+
+def _reason(validator: ValidatorName, parameter: str, reason: str) -> ValidationError:
+    """Build a rejection whose reason is a member of the validator's vocabulary.
+
+    The v1.1 validators use a closed tag set so the audit record cannot grow a
+    typo. An unlisted tag is a host bug, not model input, and fails loudly.
+    """
+    vocabulary = (
+        _GIT_REVISION_REASONS
+        if validator is ValidatorName.GIT_REVISION
+        else _REPO_RELATIVE_PATH_REASONS
+    )
+    if reason not in vocabulary:
+        raise ValueError(f"{reason!r} is not a {validator.value} reason")
+    return ValidationError(validator.value, parameter, reason)
 
 
 def _require_string(value: object, validator: ValidatorName, parameter: str) -> str:

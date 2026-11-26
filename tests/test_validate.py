@@ -2,7 +2,8 @@
 
 Three contracts are pinned here:
 
-* the seven named validators of plan §7.2, including their exact length,
+* the named validators of plan §7.2 and the two v1.1 additions
+  (``git-revision`` and ``repo-relative-path``), including their exact length,
   charset, token, and bound rules and their audit-friendly rejection reasons;
 * the injection corpus split of plan §10.1, stored under
   ``tests/fixtures/injection/`` as a complete matrix: every payload names the
@@ -36,7 +37,9 @@ from read_tools.envelope import ErrorCode
 from read_tools.policy import InvalidPattern, Policy, RefusalReason, match, validate_pattern
 from read_tools.validate import (
     MAX_ENV_NAME_LENGTH,
+    MAX_GIT_REVISION_LENGTH,
     MAX_QUERY_LENGTH,
+    MAX_REPO_RELATIVE_PATH_LENGTH,
     MAX_SYSTEMD_UNIT_LENGTH,
     VALIDATOR_NAMES,
     ValidationError,
@@ -45,9 +48,11 @@ from read_tools.validate import (
     validate_bounded_int,
     validate_enum_token,
     validate_env_name,
+    validate_git_revision,
     validate_glob_pattern,
     validate_parameter,
     validate_query_string,
+    validate_repo_relative_path,
     validate_sandboxed_path,
     validate_systemd_unit_name,
 )
@@ -124,6 +129,8 @@ STRING_VALIDATOR_NAMES = (
     ValidatorName.SYSTEMD_UNIT_NAME,
     ValidatorName.ENV_NAME,
     ValidatorName.QUERY_STRING,
+    ValidatorName.GIT_REVISION,
+    ValidatorName.REPO_RELATIVE_PATH,
 )
 
 SYSTEMD_UNIT_RE = re.compile(r"[A-Za-z0-9@._:-]{1,128}")
@@ -182,14 +189,15 @@ def _assert_inert(validator: str, value: str, policy: Policy) -> None:
 
     ``sandboxed-path`` is the only validator allowed to change the string: a
     relative path becomes the normalized absolute path the walk visited, while
-    the final component (wildcards and all) remains byte-for-byte identical.
+    the caller's bytes (wildcards and all) remain the lexical tail.
     """
     result = _run(validator, value, policy)
     if validator == ValidatorName.SANDBOXED_PATH.value:
         assert isinstance(result, str)
         assert os.path.isabs(result)
         assert result == os.path.normpath(result)
-        assert os.path.basename(result) == value
+        expected = value if os.path.isabs(value) else os.path.join(str(ROOT), value)
+        assert result == os.path.normpath(expected)
         assert os.path.exists(result)
     else:
         assert result == value
@@ -242,13 +250,13 @@ def test_must_be_inert_corpus(entry: dict[str, Any], sandbox: Policy) -> None:
 
 
 def test_corpus_sizes_match_the_plan() -> None:
-    """The normative corpus is transcribed exactly: 27 rejects and 8 inerts."""
-    assert len(MUST_REJECT["payloads"]) == 27
-    assert len(MUST_BE_INERT["payloads"]) == 8
+    """The normative corpus is transcribed exactly: 37 rejects and 12 inerts."""
+    assert len(MUST_REJECT["payloads"]) == 37
+    assert len(MUST_BE_INERT["payloads"]) == 12
 
 
 def test_corpus_partitions_every_string_validator_class() -> None:
-    """Every payload declares a complete, disjoint verdict for all five classes."""
+    """Every payload declares a complete, disjoint verdict for all seven classes."""
     classes = {member.value for member in STRING_VALIDATOR_NAMES}
     assert set(MUST_REJECT["validator_classes"]) == classes
     assert set(MUST_BE_INERT["validator_classes"]) == classes
@@ -709,6 +717,136 @@ def test_query_rejects_non_string() -> None:
 
 
 # ---------------------------------------------------------------------------
+# git-revision (v1.1, plan §3.2)
+# ---------------------------------------------------------------------------
+
+VALID_REVISIONS = (
+    "HEAD",
+    "HEAD~3",
+    "HEAD^2",
+    "@",
+    "@~2",
+    "main",
+    "refs/heads/main",
+    "feature/one.two",
+    "v1.0.0",
+    "4b825dc642cb6eb9a060e54bf8d69288fbee4904",
+    "_draft",
+    "a" * MAX_GIT_REVISION_LENGTH,
+)
+
+INVALID_REVISIONS = (
+    ("", "empty"),
+    ("a" * (MAX_GIT_REVISION_LENGTH + 1), "too_long"),
+    ("a\nb", "control_character"),
+    ("a b", "whitespace"),
+    ("-rf", "leading_dash"),
+    ("--all", "leading_dash"),
+    ("./HEAD", "leading_dot"),
+    ("~/HEAD", "leading_tilde"),
+    ("HEAD:path", "invalid_character"),
+    ("HEAD;rm", "invalid_character"),
+    ("a\\b", "invalid_character"),
+    ("/etc/shadow", "invalid_start"),
+    ("^HEAD", "invalid_start"),
+    ("a..b", "parent_segment"),
+    ("HEAD//main", "duplicate_slash"),
+    ("refs/heads/main/", "trailing_slash"),
+    ("refs/heads/main.lock", "lock_suffix"),
+)
+
+
+@pytest.mark.parametrize("revision", VALID_REVISIONS)
+def test_git_revision_accepts_valid_tokens(revision: str) -> None:
+    """The revision token round-trips byte-for-byte; nothing is rewritten."""
+    assert validate_git_revision(revision) == revision
+
+
+@pytest.mark.parametrize(("revision", "reason"), INVALID_REVISIONS)
+def test_git_revision_rejections_have_auditable_reasons(revision: str, reason: str) -> None:
+    """Every §3.2 rule maps to exactly one closed-vocabulary reason tag."""
+    with pytest.raises(ValidationError) as info:
+        validate_git_revision(revision)
+    exc = info.value
+    assert exc.code is ErrorCode.E_INVALID_ARGUMENT
+    assert exc.validator == ValidatorName.GIT_REVISION.value
+    assert exc.reason == reason
+    if revision:
+        assert revision not in str(exc)
+
+
+def test_git_revision_rejects_non_string() -> None:
+    """No coercion from a non-string; the gate is total over ``object``."""
+    with pytest.raises(ValidationError) as info:
+        validate_git_revision(cast(str, 1))
+    assert info.value.reason == "not_a_string"
+
+
+# ---------------------------------------------------------------------------
+# repo-relative-path (v1.1, plan §3.2)
+# ---------------------------------------------------------------------------
+
+VALID_REPO_PATHS = (
+    "src/main.py",
+    "README.md",
+    "a",
+    "docs/research/plan.md",
+    "naïve.json",
+    "%00",
+    "a..b",
+    "dir/file-1_2.txt",
+    "a" * MAX_REPO_RELATIVE_PATH_LENGTH,
+)
+
+INVALID_REPO_PATHS = (
+    ("", "empty"),
+    ("a" * (MAX_REPO_RELATIVE_PATH_LENGTH + 1), "too_long"),
+    ("a\nb", "control_character"),
+    ("a b", "whitespace"),
+    ("name with spaces.txt", "whitespace"),
+    ("/etc/passwd", "absolute_path"),
+    ("-rf", "leading_dash"),
+    ("./src", "leading_dot"),
+    ("~/src", "leading_tilde"),
+    ("a\\b", "backslash"),
+    ("src/*.py", "glob_character"),
+    ("src/?ain.py", "glob_character"),
+    ("src/[a]b", "glob_character"),
+    ("a//b", "empty_segment"),
+    ("a/", "empty_segment"),
+    ("a/../b", "parent_segment"),
+    ("a/./b", "current_segment"),
+    ("a/-b", "leading_dash_segment"),
+)
+
+
+@pytest.mark.parametrize("path", VALID_REPO_PATHS)
+def test_repo_relative_path_accepts_valid_paths(path: str) -> None:
+    """A legal repo path is returned unchanged: no ``normpath``, no unquoting."""
+    assert validate_repo_relative_path(path) == path
+
+
+@pytest.mark.parametrize(("path", "reason"), INVALID_REPO_PATHS)
+def test_repo_relative_path_rejections_have_auditable_reasons(path: str, reason: str) -> None:
+    """Shape, segment, and glob-character failures stay distinguishable."""
+    with pytest.raises(ValidationError) as info:
+        validate_repo_relative_path(path)
+    exc = info.value
+    assert exc.code is ErrorCode.E_INVALID_ARGUMENT
+    assert exc.validator == ValidatorName.REPO_RELATIVE_PATH.value
+    assert exc.reason == reason
+    if path:
+        assert path not in str(exc)
+
+
+def test_repo_relative_path_rejects_non_string() -> None:
+    """The validator never lets a ``TypeError`` escape."""
+    with pytest.raises(ValidationError) as info:
+        validate_repo_relative_path(cast(str, ["src"]))
+    assert info.value.reason == "not_a_string"
+
+
+# ---------------------------------------------------------------------------
 # enum-token
 # ---------------------------------------------------------------------------
 
@@ -750,7 +888,7 @@ def test_enum_token_rejects_empty_allowed_set_and_non_string() -> None:
 
 
 def test_validator_names_are_exactly_the_plan_list() -> None:
-    """Seven names, spelled exactly as ``x-validator`` spells them."""
+    """Nine names, spelled exactly as ``x-validator`` spells them."""
     assert {
         "sandboxed-path",
         "glob-pattern",
@@ -759,6 +897,8 @@ def test_validator_names_are_exactly_the_plan_list() -> None:
         "bounded-int",
         "query-string",
         "enum-token",
+        "git-revision",
+        "repo-relative-path",
     } == VALIDATOR_NAMES
 
 
@@ -766,6 +906,8 @@ def test_is_implemented_validator() -> None:
     """The loader (row 8) uses this predicate to refuse unknown names."""
     assert is_implemented_validator("sandboxed-path") is True
     assert is_implemented_validator("systemd-unit-name") is True
+    assert is_implemented_validator("git-revision") is True
+    assert is_implemented_validator("repo-relative-path") is True
     assert is_implemented_validator("yaml-fragment") is False
     assert is_implemented_validator("") is False
 
@@ -796,6 +938,10 @@ def test_chain_dispatches_every_validator_by_string_and_enum(sandbox: Policy) ->
     )
     assert validate_parameter("offset", 3, validator="bounded-int", minimum=1, maximum=10) == 3
     assert validate_parameter("query", "*", validator="query-string") == "*"
+    assert validate_parameter("revision", "HEAD~2", validator="git-revision") == "HEAD~2"
+    assert (
+        validate_parameter("path", "src/main.py", validator="repo-relative-path") == "src/main.py"
+    )
     assert validate_parameter("sort", "asc", validator="enum-token", enum=("asc", "desc")) == "asc"
 
 
@@ -1024,3 +1170,93 @@ def test_path_result_invariants(text: str, sandbox: Policy) -> None:
     assert os.path.isabs(result)
     assert result == os.path.normpath(result)
     assert ".." not in result.split("/")
+
+
+# ---------------------------------------------------------------------------
+# Property-based tests for the two v1.1 validators (plan §3.2)
+# ---------------------------------------------------------------------------
+
+GIT_REVISION_CHARS = frozenset(string.ascii_letters + string.digits + "._~^@/-")
+GIT_REVISION_START = frozenset(string.ascii_letters + string.digits + "_@")
+REPO_PATH_FORBIDDEN = frozenset("*?[]")
+REPO_PATH_ALPHABET = "abcZ09._~^@/-:*?[]\\ \n\t\x00é%$"
+
+
+def _predicate_git_revision(text: str) -> bool:
+    """The §3.2 predicate, spelled independently of the implementation."""
+    if not text or len(text) > MAX_GIT_REVISION_LENGTH:
+        return False
+    if _has_control(text) or any(char.isspace() for char in text):
+        return False
+    if text[0] in "-.~":
+        return False
+    if any(char not in GIT_REVISION_CHARS for char in text):
+        return False
+    if text[0] not in GIT_REVISION_START:
+        return False
+    return not (".." in text or "//" in text or text.endswith("/") or text.endswith(".lock"))
+
+
+def _predicate_repo_relative_path(text: str) -> bool:
+    """The §3.2 predicate for repo-relative paths, independent of the code."""
+    if not text or len(text) > MAX_REPO_RELATIVE_PATH_LENGTH:
+        return False
+    if _has_control(text) or any(char.isspace() for char in text):
+        return False
+    if text.startswith("/"):
+        return False
+    if text[0] in "-.~":
+        return False
+    if "\\" in text:
+        return False
+    if any(char in REPO_PATH_FORBIDDEN for char in text):
+        return False
+    segments = text.split("/")
+    return not (
+        any(segment == "" for segment in segments)
+        or any(segment in {".", ".."} for segment in segments)
+        or any(segment.startswith("-") for segment in segments)
+    )
+
+
+@given(text=st.text(alphabet=REPO_PATH_ALPHABET, max_size=140))
+@settings(max_examples=300, deadline=None)
+def test_git_revision_property(text: str) -> None:
+    """Accepted exactly when every §3.2 rule holds; accepted tokens are unchanged."""
+    _assert_acceptance(validate_git_revision, text, _predicate_git_revision(text))
+
+
+@given(text=st.text(alphabet=REPO_PATH_ALPHABET, max_size=60))
+@settings(max_examples=300, deadline=None)
+def test_repo_relative_path_property(text: str) -> None:
+    """Accepted exactly when every §3.2 rule holds; accepted paths are unchanged."""
+    _assert_acceptance(validate_repo_relative_path, text, _predicate_repo_relative_path(text))
+
+
+@given(
+    parts=st.lists(
+        st.sampled_from(["a", "b", "file.py", "a..b", "naïve", "%00", "dir-1"]),
+        min_size=1,
+        max_size=4,
+    )
+)
+@settings(max_examples=100, deadline=None)
+def test_repo_relative_path_accepts_legal_segment_chains(parts: list[str]) -> None:
+    """A chain of legal segments is legal and untouched."""
+    text = "/".join(parts)
+    assert validate_repo_relative_path(text) == text
+
+
+@given(
+    prefix=st.text(alphabet="abcZ09._~^@/-", max_size=8),
+    suffix=st.text(alphabet="abcZ09._~^@/-", max_size=8),
+)
+@settings(max_examples=100, deadline=None)
+def test_git_revision_never_returns_a_rewritten_token(prefix: str, suffix: str) -> None:
+    """Accepted tokens round-trip exactly: no normalization, no trimming."""
+    text = prefix + "HEAD" + suffix
+    try:
+        result = validate_git_revision(text)
+    except ValidationError:
+        return
+    assert result == text

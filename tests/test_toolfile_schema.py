@@ -36,6 +36,8 @@ DECLARED_VALIDATORS = {
     "bounded-int",
     "query-string",
     "enum-token",
+    "git-revision",
+    "repo-relative-path",
 }
 
 #: (fixture, expected instance path, message fragment). Together the pair proves
@@ -152,7 +154,7 @@ def test_max_document_bytes_is_accepted_in_the_tool_limit_set(name: str) -> None
 
 
 def test_validator_enum_matches_the_plan() -> None:
-    """``x-validator`` accepts exactly the seven section 7.2 validator names."""
+    """``x-validator`` accepts exactly the declared section 7.2 / v1.1 names."""
     schema = load_json(SCHEMA_PATH)
     assert set(schema["$defs"]["validatorName"]["enum"]) == DECLARED_VALIDATORS
 

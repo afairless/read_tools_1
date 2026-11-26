@@ -375,7 +375,7 @@ def test_unimplemented_slot_validator_is_refused() -> None:
 
 
 def test_all_plan_validators_are_implemented_by_default() -> None:
-    """The default set is exactly the seven names of plan section 7.2."""
+    """The default set is exactly the declared names of plans 7.2 and v1.1 3.2."""
     assert {
         "sandboxed-path",
         "glob-pattern",
@@ -384,6 +384,8 @@ def test_all_plan_validators_are_implemented_by_default() -> None:
         "bounded-int",
         "query-string",
         "enum-token",
+        "git-revision",
+        "repo-relative-path",
     } == VALIDATOR_NAMES
     loaded()
     load_fixture("valid_argv.json")
