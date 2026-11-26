@@ -46,6 +46,7 @@ PLAN_CODES = (
     "E_TIMEOUT",
     "E_BINARY_MISSING",
     "E_PARSE_FAILED",
+    "E_UNSUPPORTED_FORMAT",
     "E_UPSTREAM_FAILED",
     "E_UNSUPPORTED_PLATFORM",
     "E_INVALID_CATALOG",
@@ -79,6 +80,18 @@ def test_error_code_is_its_own_wire_value(code: ErrorCode) -> None:
     assert str(code) == code.value
     assert f"{code}" == code.value
     assert json.dumps({"code": code}) == json.dumps({"code": code.value})
+
+
+def test_unsupported_format_has_the_plan_message() -> None:
+    """v1.1 plan section 3.3 adds one code with one literal message."""
+    payload = ErrorPayload.for_code(ErrorCode.E_UNSUPPORTED_FORMAT, {"reason": "use_read_file"})
+
+    assert payload.message == "Document format is not supported."
+    assert payload.to_dict() == {
+        "code": "E_UNSUPPORTED_FORMAT",
+        "message": "Document format is not supported.",
+        "details": {"reason": "use_read_file"},
+    }
 
 
 def test_every_code_has_one_fixed_human_safe_message() -> None:

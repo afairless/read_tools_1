@@ -70,6 +70,35 @@ The catalog path is selected in this order:
 Exit status is `0` for a successful envelope, `1` for a tool or argument
 failure, and `2` for a catalog load failure or an argparse usage error.
 
+### Error codes
+
+A failed envelope carries one code from the closed enum in
+`src/read_tools/envelope.py`. Messages are fixed literals with no
+interpolation; per-call specifics travel in `details`.
+
+| Code | Meaning |
+| --- | --- |
+| `E_PRIVILEGED` | Refusing to run with elevated privileges. |
+| `E_UNKNOWN_TOOL` | No such tool in the catalog. |
+| `E_INVALID_ARGUMENT` | One or more arguments are invalid. |
+| `E_PATH_REFUSED` | Path is not permitted by policy. |
+| `E_NOT_FOUND` | Path does not exist. |
+| `E_PERMISSION_DENIED` | Permission denied. |
+| `E_NOT_REGULAR_FILE` | Path is not a regular file. |
+| `E_NOT_A_DIRECTORY` | Path is not a directory. |
+| `E_BINARY_FILE` | File content is binary, not text. |
+| `E_TOO_LARGE` | Input exceeds the configured size cap. |
+| `E_TOO_MANY_ENTRIES` | Result exceeds the configured entry cap. |
+| `E_DEADLINE_EXCEEDED` | The operation exceeded its deadline. |
+| `E_TIMEOUT` | The child process exceeded its timeout. |
+| `E_BINARY_MISSING` | The required program is not available. |
+| `E_PARSE_FAILED` | Content could not be parsed in the requested format. |
+| `E_UNSUPPORTED_FORMAT` | Document format is not supported (v1.1 plan §3.3); used by `read_document`. |
+| `E_UPSTREAM_FAILED` | The child process exited with a failure status. |
+| `E_UNSUPPORTED_PLATFORM` | The operation is unsupported on this platform. |
+| `E_INVALID_CATALOG` | The catalog document is invalid. |
+| `E_INTERNAL` | An internal error occurred. |
+
 ### From Python
 
 ```python

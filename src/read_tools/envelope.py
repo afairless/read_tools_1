@@ -69,6 +69,7 @@ class ErrorCode(StrEnum):
     E_TIMEOUT = "E_TIMEOUT"
     E_BINARY_MISSING = "E_BINARY_MISSING"
     E_PARSE_FAILED = "E_PARSE_FAILED"
+    E_UNSUPPORTED_FORMAT = "E_UNSUPPORTED_FORMAT"
     E_UPSTREAM_FAILED = "E_UPSTREAM_FAILED"
     E_UNSUPPORTED_PLATFORM = "E_UNSUPPORTED_PLATFORM"
     E_INVALID_CATALOG = "E_INVALID_CATALOG"
@@ -94,6 +95,7 @@ ERROR_MESSAGES: Mapping[ErrorCode, str] = {
     ErrorCode.E_TIMEOUT: "The child process exceeded its timeout.",
     ErrorCode.E_BINARY_MISSING: "The required program is not available.",
     ErrorCode.E_PARSE_FAILED: "Content could not be parsed in the requested format.",
+    ErrorCode.E_UNSUPPORTED_FORMAT: "Document format is not supported.",
     ErrorCode.E_UPSTREAM_FAILED: "The child process exited with a failure status.",
     ErrorCode.E_UNSUPPORTED_PLATFORM: "The operation is unsupported on this platform.",
     ErrorCode.E_INVALID_CATALOG: "The catalog document is invalid.",
