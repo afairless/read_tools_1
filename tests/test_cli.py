@@ -423,7 +423,7 @@ def test_build_registry_contains_every_native_handler() -> None:
         *DB_HANDLERS,
     }
 
-    assert len(registry) == 15
+    assert len(registry) == 16
     assert set(registry.names) == expected
     assert "filesystem.read_file" in registry
 
@@ -439,7 +439,7 @@ def test_build_executor_uses_defaults_and_explicit_parts() -> None:
 
     assert explicit.registry is explicit_registry
     assert isinstance(default.registry, HandlerRegistry)
-    assert len(default.registry) == 15
+    assert len(default.registry) == 16
 
 
 def test_build_command_runner_uses_bounded_runner_by_default() -> None:

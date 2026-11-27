@@ -2111,6 +2111,135 @@
         "max_output_bytes": 262144,
         "deadline_seconds": 5
       }
+    },
+    {
+      "name": "sqlite_table",
+      "title": "SQLite table rows",
+      "category": "database",
+      "read_only": true,
+      "description": "Returns rows of one table or view in a local SQLite database with a fixed read-only SELECT and bound row caps. Column names are validated identifiers and quote-doubled; values are converted by column type. Never creates, alters, writes, or locks the database.",
+      "exec": {
+        "kind": "native",
+        "handler": "database.sqlite_table"
+      },
+      "parameters": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "db_path",
+          "table"
+        ],
+        "properties": {
+          "db_path": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 4096,
+            "x-validator": "sandboxed-path",
+            "description": "Path to a regular SQLite database file."
+          },
+          "table": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 64,
+            "x-validator": "table-identifier",
+            "description": "Table or view name to read."
+          },
+          "limit": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 500,
+            "default": 100,
+            "x-validator": "bounded-int",
+            "description": "Maximum number of rows to return (1-500)."
+          },
+          "offset": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 1000000,
+            "default": 0,
+            "x-validator": "bounded-int",
+            "description": "Number of rows to skip (0-1000000)."
+          },
+          "order_by": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 64,
+            "x-validator": "table-identifier",
+            "description": "Column to order by; must exist in the table."
+          },
+          "descending": {
+            "type": "boolean",
+            "default": false,
+            "description": "Order descending when order_by is supplied."
+          }
+        }
+      },
+      "returns": {
+        "type": "object",
+        "description": "Rows of one SQLite table or view, converted per column type.",
+        "required": [
+          "db_path",
+          "table",
+          "columns",
+          "rows",
+          "row_count",
+          "cells_skipped",
+          "truncated",
+          "wal",
+          "stale"
+        ],
+        "additionalProperties": false,
+        "properties": {
+          "db_path": {
+            "type": "string",
+            "description": "Validated path of the database that was inspected."
+          },
+          "table": {
+            "type": "string",
+            "description": "Validated table or view name that was read."
+          },
+          "columns": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Column names in PRAGMA table_info order; keys of every row."
+          },
+          "rows": {
+            "type": "array",
+            "items": {
+              "type": "object"
+            },
+            "description": "Row objects keyed by column name."
+          },
+          "row_count": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "Number of entries in rows."
+          },
+          "cells_skipped": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "Number of TEXT cells truncated to MAX_CELL_CHARS."
+          },
+          "truncated": {
+            "type": "boolean",
+            "description": "True when the row or output cap stopped the read."
+          },
+          "wal": {
+            "type": "boolean",
+            "description": "True when the database header declares WAL."
+          },
+          "stale": {
+            "type": "boolean",
+            "description": "True when a pre-existing -wal or -journal sidecar exists and immutable=1 therefore ignores unmerged content."
+          }
+        }
+      },
+      "limits": {
+        "max_output_bytes": 262144,
+        "deadline_seconds": 5
+      }
     }
   ]
 }

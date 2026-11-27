@@ -39,20 +39,25 @@ import json
 import os
 import sqlite3
 import stat
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping, Sequence
 from typing import Any, Final
 from urllib.parse import quote
 
 from read_tools.envelope import ErrorCode, code_for_os_error
 from read_tools.executor import Deadline, DispatchContext, ExecutionError, HandlerResult
 from read_tools.registry import Handler
+from read_tools.validate import ValidationError, validate_table_identifier
 
 __all__ = [
     "DEFAULT_MAX_DOCUMENT_BYTES",
     "DEFAULT_MAX_OUTPUT_BYTES",
     "DEFAULT_MAX_TABLES",
+    "DEFAULT_ROW_LIMIT",
     "HANDLERS",
+    "MAX_CELL_CHARS",
     "MAX_MAX_TABLES",
+    "MAX_ROW_LIMIT",
+    "MAX_ROW_OFFSET",
     "SQLITE_HEADER_BYTES",
     "SQLITE_MAGIC",
     "SQLITE_SCHEMA_HANDLER_ID",
@@ -60,6 +65,11 @@ __all__ = [
     "SQLITE_SCHEMA_RETURNS",
     "SQLITE_SCHEMA_TOOL",
     "SQLITE_SCHEMA_TOOL_NAME",
+    "SQLITE_TABLE_HANDLER_ID",
+    "SQLITE_TABLE_LIMITS",
+    "SQLITE_TABLE_RETURNS",
+    "SQLITE_TABLE_TOOL",
+    "SQLITE_TABLE_TOOL_NAME",
     "SQLITE_WRITE_VERSION_OFFSET",
     "quote_identifier",
     "sqlite_schema",
@@ -203,6 +213,162 @@ def quote_identifier(name: str) -> str:
     return '"' + name.replace('"', '""') + '"'
 
 
+# ---------------------------------------------------------------------------
+# sqlite_table (v1.1 plan §4.5)
+# ---------------------------------------------------------------------------
+
+#: Logical handler id of the catalog's ``sqlite_table`` tool.
+SQLITE_TABLE_HANDLER_ID: Final = "database.sqlite_table"
+
+#: Catalog tool name; the executor looks tools up by exact match.
+SQLITE_TABLE_TOOL_NAME: Final = "sqlite_table"
+
+#: ``limit``/``offset`` bounds (plan §4.5).
+DEFAULT_ROW_LIMIT: Final = 100
+MAX_ROW_LIMIT: Final = 500
+MAX_ROW_OFFSET: Final = 1000000
+
+#: A TEXT cell longer than this is emitted as its first 4096 characters and
+#: counted in ``cells_skipped`` (plan §4.5).
+MAX_CELL_CHARS: Final = 4096
+
+#: Per-tool limits; the same caps as ``sqlite_schema``.
+SQLITE_TABLE_LIMITS: Final[Mapping[str, int]] = {
+    "max_output_bytes": 262144,
+    "deadline_seconds": 5,
+}
+
+#: Declared ``returns`` schema for the catalog entry. Rows are objects keyed by
+#: column name, so their property set is the live schema's, not a constant.
+SQLITE_TABLE_RETURNS: Final[Mapping[str, Any]] = {
+    "type": "object",
+    "description": "Rows of one SQLite table or view, converted per column type.",
+    "required": [
+        "db_path",
+        "table",
+        "columns",
+        "rows",
+        "row_count",
+        "cells_skipped",
+        "truncated",
+        "wal",
+        "stale",
+    ],
+    "additionalProperties": False,
+    "properties": {
+        "db_path": {
+            "type": "string",
+            "description": "Validated path of the database that was inspected.",
+        },
+        "table": {
+            "type": "string",
+            "description": "Validated table or view name that was read.",
+        },
+        "columns": {
+            "type": "array",
+            "items": {"type": "string"},
+            "description": "Column names in PRAGMA table_info order; keys of every row.",
+        },
+        "rows": {
+            "type": "array",
+            "items": {"type": "object"},
+            "description": "Row objects keyed by column name.",
+        },
+        "row_count": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "Number of entries in rows.",
+        },
+        "cells_skipped": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "Number of TEXT cells truncated to MAX_CELL_CHARS.",
+        },
+        "truncated": {
+            "type": "boolean",
+            "description": "True when the row or output cap stopped the read.",
+        },
+        "wal": {
+            "type": "boolean",
+            "description": "True when the database header declares WAL.",
+        },
+        "stale": {
+            "type": "boolean",
+            "description": (
+                "True when a pre-existing -wal or -journal sidecar exists and "
+                "immutable=1 therefore ignores unmerged content."
+            ),
+        },
+    },
+}
+
+#: The catalog entry of plan §4.5, kept beside the handler that implements it.
+SQLITE_TABLE_TOOL: Final[Mapping[str, Any]] = {
+    "name": SQLITE_TABLE_TOOL_NAME,
+    "title": "SQLite table rows",
+    "category": "database",
+    "read_only": True,
+    "description": (
+        "Returns rows of one table or view in a local SQLite database with a fixed "
+        "read-only SELECT and bound row caps. Column names are validated identifiers "
+        "and quote-doubled; values are converted by column type. Never creates, "
+        "alters, writes, or locks the database."
+    ),
+    "exec": {"kind": "native", "handler": SQLITE_TABLE_HANDLER_ID},
+    "parameters": {
+        "type": "object",
+        "additionalProperties": False,
+        "required": ["db_path", "table"],
+        "properties": {
+            "db_path": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 4096,
+                "x-validator": "sandboxed-path",
+                "description": "Path to a regular SQLite database file.",
+            },
+            "table": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 64,
+                "x-validator": "table-identifier",
+                "description": "Table or view name to read.",
+            },
+            "limit": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": MAX_ROW_LIMIT,
+                "default": DEFAULT_ROW_LIMIT,
+                "x-validator": "bounded-int",
+                "description": "Maximum number of rows to return (1-500).",
+            },
+            "offset": {
+                "type": "integer",
+                "minimum": 0,
+                "maximum": MAX_ROW_OFFSET,
+                "default": 0,
+                "x-validator": "bounded-int",
+                "description": "Number of rows to skip (0-1000000).",
+            },
+            "order_by": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 64,
+                "x-validator": "table-identifier",
+                "description": "Column to order by; must exist in the table.",
+            },
+            "descending": {
+                "type": "boolean",
+                "default": False,
+                "description": "Order descending when order_by is supplied.",
+            },
+        },
+    },
+    "returns": dict(SQLITE_TABLE_RETURNS),
+    "limits": dict(SQLITE_TABLE_LIMITS),
+}
+
+
 def sqlite_schema(context: DispatchContext) -> HandlerResult:
     """List the tables and views of one SQLite database (plan §4.4).
 
@@ -270,12 +436,231 @@ def sqlite_schema(context: DispatchContext) -> HandlerResult:
         "wal": wal,
         "stale": stale,
     }
-    encoded, trimmed = _fit_output(data, tables, max_output_bytes=max_output_bytes)
+    encoded, trimmed = _fit_output(data, tables, "count", max_output_bytes=max_output_bytes)
     return HandlerResult(
         data=data,
         truncated=truncated or trimmed,
         bytes_out=len(encoded),
     )
+
+
+def sqlite_table(context: DispatchContext) -> HandlerResult:
+    """Return rows of one table or view (plan §4.5).
+
+    The table name and ``order_by`` are validated identifiers and quote-doubled
+    by :func:`quote_identifier`; every other value is a bound parameter
+    (``LIMIT ? OFFSET ?``). ``order_by`` must exist in the live schema, else
+    ``E_INVALID_ARGUMENT`` ``reason: unknown_column`` — it is never silently
+    ignored. An unknown table is ``E_NOT_FOUND`` ``reason: unknown_table``.
+
+    Cell conversion is type-driven and lossless-or-labelled: TEXT ``str``,
+    INTEGER ``int``, REAL ``float``, NULL ``null``, BLOB ``"<blob:N bytes>"``.
+    A TEXT cell longer than :data:`MAX_CELL_CHARS` is emitted as its first 4096
+    characters and counted in ``cells_skipped``. The row cap binds ``limit + 1``
+    rows so "more rows exist" can be reported without a second query; the
+    output cap trims trailing rows and also sets ``truncated``.
+    """
+    arguments = context.arguments
+    db_path = _string_argument(arguments, "db_path")
+    table = _checked_identifier(arguments, "table")
+    limit = _bounded_int_argument(arguments, "limit", DEFAULT_ROW_LIMIT, MAX_ROW_LIMIT)
+    offset = _bounded_int_argument(arguments, "offset", 0, MAX_ROW_OFFSET, minimum=0)
+    order_by = _optional_identifier(arguments, "order_by")
+    descending = _bool_argument(arguments, "descending", default=False)
+    max_document_bytes = _positive_limit(
+        context.limits, "max_document_bytes", DEFAULT_MAX_DOCUMENT_BYTES
+    )
+    max_output_bytes = _positive_limit(context.limits, "max_output_bytes", DEFAULT_MAX_OUTPUT_BYTES)
+
+    header = _verify_database_file(db_path, max_document_bytes=max_document_bytes)
+    wal = _declares_wal(header)
+    stale = _sidecar_exists(db_path, "-wal") or _sidecar_exists(db_path, "-journal")
+
+    rows: list[dict[str, object]] = []
+    row_skips: list[int] = []
+    truncated = False
+    connection = _connect_read_only(db_path)
+    try:
+        columns = _table_columns(connection, table, context.deadline)
+        if not columns:
+            raise ExecutionError(
+                ErrorCode.E_NOT_FOUND,
+                reason="unknown_table",
+                detail="table",
+            )
+        ordered = None if order_by is None else _resolve_column(columns, order_by)
+        # Identifiers are validated and quote-doubled, so the only thing built
+        # here is an identifier; the row caps are bound parameters. The f-string
+        # is at the execute() sink on purpose: it is a single string node, and no
+        # caller value is spliced in raw.
+        order_clause = (
+            ""
+            if ordered is None
+            else f" ORDER BY {quote_identifier(ordered)} {'DESC' if descending else 'ASC'}"
+        )
+        try:
+            fetched = connection.execute(
+                f"SELECT * FROM {quote_identifier(table)}{order_clause} LIMIT ? OFFSET ?",
+                (limit + 1, offset),
+            ).fetchall()
+        except sqlite3.Error as exc:
+            raise ExecutionError(
+                ErrorCode.E_PARSE_FAILED,
+                reason="database_unreadable",
+                detail="db_path",
+            ) from exc
+        if len(fetched) > limit:
+            truncated = True
+            fetched = fetched[:limit]
+        for row in fetched:
+            _check_deadline(context.deadline)
+            values: dict[str, object] = {}
+            skipped = 0
+            for name, value in zip(columns, row, strict=True):
+                converted, was_truncated = _cell_value(value)
+                values[name] = converted
+                if was_truncated:
+                    skipped += 1
+            rows.append(values)
+            row_skips.append(skipped)
+    finally:
+        connection.close()
+
+    data: dict[str, object] = {
+        "db_path": db_path,
+        "table": table,
+        "columns": list(columns),
+        "rows": rows,
+        "row_count": len(rows),
+        "cells_skipped": sum(row_skips),
+        "truncated": truncated,
+        "wal": wal,
+        "stale": stale,
+    }
+    encoded, trimmed = _fit_output(
+        data,
+        rows,
+        "row_count",
+        max_output_bytes=max_output_bytes,
+        on_drop=lambda: _drop_row_skip(data, row_skips),
+    )
+    return HandlerResult(
+        data=data,
+        truncated=truncated or trimmed,
+        bytes_out=len(encoded),
+    )
+
+
+def _drop_row_skip(data: dict[str, object], row_skips: list[int]) -> None:
+    """Adjust ``cells_skipped`` when the output cap drops a row."""
+    if row_skips:
+        row_skips.pop()
+    data["cells_skipped"] = sum(row_skips)
+
+
+def _table_columns(
+    connection: sqlite3.Connection,
+    table: str,
+    deadline: Deadline | None,
+) -> list[str]:
+    """Return the column names ``pragma_table_info`` reports for ``table``.
+
+    The name is a bound parameter, so the statement is a module constant. An
+    unknown table yields an empty list, which the caller turns into
+    ``E_NOT_FOUND`` rather than an empty answer.
+    """
+    _check_deadline(deadline)
+    try:
+        rows = connection.execute("SELECT name FROM pragma_table_info(?)", (table,)).fetchall()
+    except sqlite3.Error as exc:
+        raise ExecutionError(
+            ErrorCode.E_PARSE_FAILED,
+            reason="database_unreadable",
+            detail="db_path",
+        ) from exc
+    return [str(row[0]) for row in rows]
+
+
+def _resolve_column(columns: Sequence[str], order_by: str) -> str:
+    """Return the schema's spelling of ``order_by``, or refuse it.
+
+    SQLite column names are case-insensitive; accepting ``ID`` for a column
+    named ``id`` is therefore correct, but the value that reaches SQL is the
+    schema's own spelling, never the caller's.
+    """
+    if order_by in columns:
+        return order_by
+    folded = {name.casefold(): name for name in columns}
+    canonical = folded.get(order_by.casefold())
+    if canonical is None:
+        raise ExecutionError(
+            ErrorCode.E_INVALID_ARGUMENT,
+            reason="unknown_column",
+            detail="order_by",
+        )
+    return canonical
+
+
+def _cell_value(value: object) -> tuple[object, bool]:
+    """Convert one SQLite cell; the second item says it was truncated.
+
+    TEXT longer than :data:`MAX_CELL_CHARS` is cut to its first 4096
+    characters and reported, never silently shortened. BLOB content is never
+    materialised into the payload: its size label is the whole answer.
+    """
+    if value is None:
+        return None, False
+    if isinstance(value, bytes):
+        return f"<blob:{len(value)} bytes>", False
+    if isinstance(value, str):
+        if len(value) > MAX_CELL_CHARS:
+            return value[:MAX_CELL_CHARS], True
+        return value, False
+    if isinstance(value, bool):
+        return int(value), False
+    if isinstance(value, (int, float)):
+        return value, False
+    return str(value), False
+
+
+def _checked_identifier(arguments: Mapping[str, Any], name: str) -> str:
+    """Re-run the ``table-identifier`` validator on a value used as an identifier."""
+    value = arguments.get(name)
+    if not isinstance(value, str) or not value:
+        raise ExecutionError(
+            ErrorCode.E_INVALID_ARGUMENT,
+            reason="argument_not_a_string",
+            detail=name,
+        )
+    try:
+        return validate_table_identifier(value, parameter=name)
+    except ValidationError as exc:
+        raise ExecutionError(
+            ErrorCode.E_INVALID_ARGUMENT,
+            reason="identifier_invalid",
+            detail=name,
+        ) from exc
+
+
+def _optional_identifier(arguments: Mapping[str, Any], name: str) -> str | None:
+    """Return a validated optional identifier, or ``None`` when absent."""
+    if arguments.get(name) is None:
+        return None
+    return _checked_identifier(arguments, name)
+
+
+def _bool_argument(arguments: Mapping[str, Any], name: str, *, default: bool) -> bool:
+    """Return a boolean argument, or ``default`` when absent."""
+    value = arguments.get(name)
+    if value is None:
+        return default
+    if not isinstance(value, bool):
+        raise ExecutionError(
+            ErrorCode.E_INVALID_ARGUMENT,
+            reason="argument_not_boolean",
+            detail=name,
+        )
+    return value
 
 
 def _verify_database_file(path: str, *, max_document_bytes: int) -> bytes:
@@ -396,9 +781,11 @@ def _column_count(
 
 def _fit_output(
     data: dict[str, object],
-    tables: list[dict[str, object]],
+    entries: list[Any],
+    count_key: str,
     *,
     max_output_bytes: int,
+    on_drop: Callable[[], None] | None = None,
 ) -> tuple[bytes, bool]:
     """Serialise ``data``, dropping trailing tables until it fits the cap.
 
@@ -410,10 +797,12 @@ def _fit_output(
     """
     encoded = _serialize(data)
     trimmed = False
-    while len(encoded) > max_output_bytes and tables:
-        tables.pop()
-        data["count"] = len(tables)
+    while len(encoded) > max_output_bytes and entries:
+        entries.pop()
+        data[count_key] = len(entries)
         data["truncated"] = True
+        if on_drop is not None:
+            on_drop()
         trimmed = True
         encoded = _serialize(data)
     if len(encoded) > max_output_bytes:
@@ -461,12 +850,14 @@ def _bounded_int_argument(
     name: str,
     fallback: int,
     maximum: int,
+    *,
+    minimum: int = 1,
 ) -> int:
     """Return an in-range integer argument, or ``fallback`` when absent."""
     value = arguments.get(name)
     if value is None:
         return fallback
-    if isinstance(value, bool) or not isinstance(value, int) or not 1 <= value <= maximum:
+    if isinstance(value, bool) or not isinstance(value, int) or not minimum <= value <= maximum:
         raise ExecutionError(
             ErrorCode.E_INVALID_ARGUMENT,
             reason="integer_out_of_range",
@@ -475,8 +866,8 @@ def _bounded_int_argument(
     return value
 
 
-#: Handlers this module contributes, keyed by logical catalog id. Step 11
-#: extends the mapping with ``database.sqlite_table``.
+#: Handlers this module contributes, keyed by logical catalog id.
 HANDLERS: Final[Mapping[str, Handler]] = {
     SQLITE_SCHEMA_HANDLER_ID: sqlite_schema,
+    SQLITE_TABLE_HANDLER_ID: sqlite_table,
 }

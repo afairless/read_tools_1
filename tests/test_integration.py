@@ -50,7 +50,7 @@ from read_tools.executor import (
     HandlerResult,
 )
 from read_tools.native import metrics
-from read_tools.native.db import SQLITE_SCHEMA_TOOL_NAME
+from read_tools.native.db import SQLITE_SCHEMA_TOOL_NAME, SQLITE_TABLE_TOOL_NAME
 from read_tools.registry import HandlerRegistry
 
 REPO_ROOT: Final = Path(__file__).resolve().parents[1]
@@ -175,10 +175,12 @@ def git_show_call(repo: Path) -> dict[str, Any]:
 
 
 def build_sqlite_db(path: Path) -> Path:
-    """Create a two-table database and return its path."""
+    """Create a two-table database with two rows and return its path."""
     connection = sqlite3.connect(str(path))
     try:
         connection.execute("CREATE TABLE alpha (id INTEGER PRIMARY KEY, name TEXT)")
+        connection.execute("INSERT INTO alpha (id, name) VALUES (1, 'first')")
+        connection.execute("INSERT INTO alpha (id, name) VALUES (2, 'second')")
         connection.execute("CREATE VIEW beta AS SELECT id FROM alpha")
         connection.commit()
     finally:
@@ -194,6 +196,7 @@ TOOL_NAMES: Final[tuple[str, ...]] = tuple(
             GIT_DIFF_TOOL_NAME,
             GIT_SHOW_TOOL_NAME,
             SQLITE_SCHEMA_TOOL_NAME,
+            SQLITE_TABLE_TOOL_NAME,
         )
     )
 )
@@ -330,6 +333,7 @@ def calls(tmp_path: Path) -> dict[str, dict[str, Any]]:
         GIT_DIFF_TOOL_NAME: git_diff_call(repo),
         GIT_SHOW_TOOL_NAME: git_show_call(repo),
         SQLITE_SCHEMA_TOOL_NAME: {"db_path": str(database)},
+        SQLITE_TABLE_TOOL_NAME: {"db_path": str(database), "table": "alpha"},
     }
 
 
@@ -395,7 +399,7 @@ def test_the_matrix_covers_exactly_the_shipped_catalog(
 ) -> None:
     """The integration matrix names every shipped tool, and nothing else."""
     assert set(calls) == set(catalog.tool_names)
-    assert len(TOOL_NAMES) == 20
+    assert len(TOOL_NAMES) == 21
     for tool in catalog.tools:
         assert tool.read_only is True
         assert tool.returns is not None
