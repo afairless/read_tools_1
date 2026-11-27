@@ -83,7 +83,14 @@ SUBPROCESS_CALLABLES: Final[frozenset[str]] = frozenset(
 #: ``git_log``/``git_diff``/``git_show`` family accounted for; no existing
 #: tool may move in.
 GENERATED_FIXTURE_TOOLS: Final[frozenset[str]] = frozenset(
-    {"git_log", "git_diff", "git_show", "sqlite_schema", "sqlite_table"}
+    {
+        "git_log",
+        "git_diff",
+        "git_show",
+        "sqlite_schema",
+        "sqlite_table",
+        "read_document",
+    }
 )
 
 #: The probe's audit hook lives in the child, so this process need not import

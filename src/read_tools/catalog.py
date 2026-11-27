@@ -76,7 +76,7 @@ SUPPORTED_MINOR: Final = 1
 #: sixteen v1 tools (v2 plan section 6) plus the v1.1 additions committed so
 #: far, one step at a time (v1.1 plan section 11, TODO Notes). Kept local so
 #: this module does not import the linter just for a constant.
-EXPECTED_TOOL_COUNT: Final = 21
+EXPECTED_TOOL_COUNT: Final = 22
 
 #: Placeholder the loader substitutes with the process working directory.
 CWD_PLACEHOLDER: Final = "{cwd}"

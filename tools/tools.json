@@ -2240,6 +2240,117 @@
         "max_output_bytes": 262144,
         "deadline_seconds": 5
       }
+    },
+    {
+      "name": "read_document",
+      "title": "Document text extraction",
+      "category": "document",
+      "read_only": true,
+      "description": "Extracts text from a local DOCX, Markdown or PDF document with magic-first format detection, inflation caps and a character cap. Never writes, never fetches, and never renders or executes document content.",
+      "exec": {
+        "kind": "native",
+        "handler": "documents.read_document"
+      },
+      "parameters": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "path"
+        ],
+        "properties": {
+          "path": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 4096,
+            "x-validator": "sandboxed-path",
+            "description": "Path to a regular .docx, .md, .markdown or .pdf file."
+          },
+          "max_chars": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 262144,
+            "default": 100000,
+            "x-validator": "bounded-int",
+            "description": "Maximum characters of text to return (1-262144)."
+          },
+          "max_pages": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 200,
+            "default": 50,
+            "x-validator": "bounded-int",
+            "description": "Maximum PDF pages to extract (1-200); ignored for DOCX and Markdown."
+          }
+        }
+      },
+      "returns": {
+        "type": "object",
+        "description": "Extracted text of one DOCX, Markdown or PDF document.",
+        "required": [
+          "path",
+          "format",
+          "chars",
+          "truncated",
+          "pages_total",
+          "pages_extracted",
+          "frontmatter",
+          "text"
+        ],
+        "additionalProperties": false,
+        "properties": {
+          "path": {
+            "type": "string",
+            "description": "Validated path of the document that was read."
+          },
+          "format": {
+            "type": "string",
+            "enum": [
+              "docx",
+              "markdown",
+              "pdf"
+            ],
+            "description": "Detected format, from magic bytes first and extension second."
+          },
+          "chars": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "Number of characters actually returned in text."
+          },
+          "truncated": {
+            "type": "boolean",
+            "description": "True when max_chars or max_output_bytes cut the text."
+          },
+          "pages_total": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "description": "PDF page count; null for DOCX and Markdown."
+          },
+          "pages_extracted": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "description": "PDF pages whose text was extracted; null for DOCX and Markdown."
+          },
+          "frontmatter": {
+            "type": [
+              "object",
+              "null"
+            ],
+            "description": "Markdown frontmatter subset; null for every other format."
+          },
+          "text": {
+            "type": "string",
+            "description": "Extracted text after control-character sanitisation."
+          }
+        }
+      },
+      "limits": {
+        "max_document_bytes": 16777216,
+        "deadline_seconds": 5
+      }
     }
   ]
 }

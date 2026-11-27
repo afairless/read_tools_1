@@ -416,9 +416,9 @@ def test_valid_fixtures_still_load(name: str) -> None:
     assert load_fixture(name).tool_names
 
 
-def test_default_tool_count_is_twenty_one() -> None:
-    """The production loader pins the shipped catalog size (v1.1 step 11)."""
-    assert EXPECTED_TOOL_COUNT == 21
+def test_default_tool_count_is_twenty_two() -> None:
+    """The production loader pins the shipped catalog size (v1.1 step 13)."""
+    assert EXPECTED_TOOL_COUNT == 22
     with pytest.raises(CatalogError) as excinfo:
         load_catalog(FIXTURE_DIR / "valid_minimal.json")
 

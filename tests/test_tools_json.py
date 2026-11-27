@@ -50,6 +50,7 @@ from read_tools.catalog import EXPECTED_TOOL_COUNT, Catalog, load_catalog
 from read_tools.cli import build_registry
 from read_tools.executor import Executor
 from read_tools.native.db import SQLITE_SCHEMA_TOOL_NAME, SQLITE_TABLE_TOOL_NAME
+from read_tools.native.documents import READ_DOCUMENT_TOOL_NAME
 from tools.lint_catalog import FORBIDDEN_PARAMETER_NAME, lint_catalog
 from tools.lint_catalog import main as lint_main
 
@@ -87,6 +88,8 @@ EXPECTED_TOOL_NAMES = (
     # Family 6 -- database (v1.1 plan section 2.2)
     SQLITE_SCHEMA_TOOL_NAME,
     SQLITE_TABLE_TOOL_NAME,
+    # Family 7 -- documents (v1.1 plan section 2.2)
+    READ_DOCUMENT_TOOL_NAME,
 )
 
 #: The only argv tools of the shipped document, and the binaries they may run.
@@ -238,8 +241,8 @@ def test_catalog_loads_through_the_loader(catalog: Catalog) -> None:
 
 def test_exactly_the_expected_number_of_tools(catalog: Catalog) -> None:
     """The count is part of the contract, not an accident of the file."""
-    assert EXPECTED_TOOL_COUNT == 21
-    assert len(catalog.tools) == 21
+    assert EXPECTED_TOOL_COUNT == 22
+    assert len(catalog.tools) == 22
     assert len(catalog.tool_names) == len(set(catalog.tool_names))
 
 
@@ -320,7 +323,7 @@ def test_native_handler_registry_matches_the_catalog(document: dict[str, Any]) -
     native_handlers = {
         raw["exec"]["handler"] for raw in tools(document) if raw["exec"]["kind"] == "native"
     }
-    assert len(native_handlers) == 16
+    assert len(native_handlers) == 17
     assert set(build_registry().names) == native_handlers
 
 
@@ -526,7 +529,7 @@ def test_every_tool_declares_a_valid_returns_contract(document: dict[str, Any]) 
 def test_openai_projection_has_one_function_per_tool(catalog: Catalog) -> None:
     """The model payload names every capability and leaks no exec detail."""
     projected = catalog.to_openai_tools()
-    assert len(projected) == 21
+    assert len(projected) == 22
     assert [entry["function"]["name"] for entry in projected] == list(EXPECTED_TOOL_NAMES)
     for entry in projected:
         assert set(entry) == {"type", "function"}
