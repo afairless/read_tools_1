@@ -49,6 +49,7 @@ from read_tools.executor import (
     Executor,
     HandlerResult,
 )
+from read_tools.native.compute import HANDLERS as COMPUTE_HANDLERS
 from read_tools.native.config import HANDLERS as CONFIG_HANDLERS
 from read_tools.native.db import HANDLERS as DB_HANDLERS
 from read_tools.native.documents import HANDLERS as DOCUMENT_HANDLERS
@@ -423,9 +424,10 @@ def test_build_registry_contains_every_native_handler() -> None:
         *METRICS_HANDLERS,
         *DB_HANDLERS,
         *DOCUMENT_HANDLERS,
+        *COMPUTE_HANDLERS,
     }
 
-    assert len(registry) == 17
+    assert len(registry) == 18
     assert set(registry.names) == expected
     assert "filesystem.read_file" in registry
 
@@ -441,7 +443,7 @@ def test_build_executor_uses_defaults_and_explicit_parts() -> None:
 
     assert explicit.registry is explicit_registry
     assert isinstance(default.registry, HandlerRegistry)
-    assert len(default.registry) == 17
+    assert len(default.registry) == 18
 
 
 def test_build_command_runner_uses_bounded_runner_by_default() -> None:

@@ -2351,6 +2351,60 @@
         "max_document_bytes": 16777216,
         "deadline_seconds": 5
       }
+    },
+    {
+      "name": "calculator",
+      "title": "Arithmetic calculator",
+      "category": "compute",
+      "read_only": true,
+      "description": "Evaluates one arithmetic expression over 34-digit decimals: + - * / // % **, unary signs, pi, e and a fixed 32-name function table. No names, attributes, subscripts, lambdas or comparisons exist, and exponents are bounded.",
+      "exec": {
+        "kind": "native",
+        "handler": "compute.calculator"
+      },
+      "parameters": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "expression"
+        ],
+        "properties": {
+          "expression": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 256,
+            "x-validator": "query-string",
+            "description": "Arithmetic expression, e.g. '2 + 3 * 4' or 'sqrt(2)'. At most 256 characters."
+          }
+        }
+      },
+      "returns": {
+        "type": "object",
+        "description": "Exact decimal result of one arithmetic expression.",
+        "required": [
+          "expression",
+          "value",
+          "approximate"
+        ],
+        "additionalProperties": false,
+        "properties": {
+          "expression": {
+            "type": "string",
+            "description": "The caller's expression, unchanged."
+          },
+          "value": {
+            "type": "string",
+            "description": "Decimal string of the result. Never a JSON number, so a 34-digit value cannot be rounded by a float parser."
+          },
+          "approximate": {
+            "type": "boolean",
+            "description": "True when a transcendental function or an irrational constant contributed; false for exact arithmetic and exact helpers."
+          }
+        }
+      },
+      "limits": {
+        "deadline_seconds": 2
+      }
     }
   ]
 }

@@ -50,6 +50,7 @@ from read_tools.executor import (
     HandlerResult,
 )
 from read_tools.native import metrics
+from read_tools.native.compute import CALCULATOR_TOOL_NAME
 from read_tools.native.db import SQLITE_SCHEMA_TOOL_NAME, SQLITE_TABLE_TOOL_NAME
 from read_tools.native.documents import READ_DOCUMENT_TOOL_NAME
 from read_tools.registry import HandlerRegistry
@@ -208,6 +209,7 @@ TOOL_NAMES: Final[tuple[str, ...]] = tuple(
             SQLITE_SCHEMA_TOOL_NAME,
             SQLITE_TABLE_TOOL_NAME,
             READ_DOCUMENT_TOOL_NAME,
+            CALCULATOR_TOOL_NAME,
         )
     )
 )
@@ -347,6 +349,7 @@ def calls(tmp_path: Path) -> dict[str, dict[str, Any]]:
         SQLITE_SCHEMA_TOOL_NAME: {"db_path": str(database)},
         SQLITE_TABLE_TOOL_NAME: {"db_path": str(database), "table": "alpha"},
         READ_DOCUMENT_TOOL_NAME: {"path": str(markdown)},
+        CALCULATOR_TOOL_NAME: {"expression": "2 + 3 * 4"},
     }
 
 
@@ -412,7 +415,7 @@ def test_the_matrix_covers_exactly_the_shipped_catalog(
 ) -> None:
     """The integration matrix names every shipped tool, and nothing else."""
     assert set(calls) == set(catalog.tool_names)
-    assert len(TOOL_NAMES) == 22
+    assert len(TOOL_NAMES) == 23
     for tool in catalog.tools:
         assert tool.read_only is True
         assert tool.returns is not None

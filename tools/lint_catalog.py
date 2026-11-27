@@ -67,7 +67,7 @@ from typing import Any
 
 #: The shipped catalog holds exactly the sixteen v1 tools of plan section 6
 #: plus the v1.1 additions committed so far (v1.1 plan section 11).
-EXPECTED_TOOL_COUNT = 22
+EXPECTED_TOOL_COUNT = 23
 
 #: The closed limit key set of plan section 5.4, extended by the v1.1 plan
 #: section 2.4 with ``max_document_bytes``.

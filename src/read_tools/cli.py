@@ -64,6 +64,7 @@ from read_tools.executor import (
     Executor,
     HandlerResult,
 )
+from read_tools.native.compute import HANDLERS as COMPUTE_HANDLERS
 from read_tools.native.config import HANDLERS as CONFIG_HANDLERS
 from read_tools.native.db import HANDLERS as DB_HANDLERS
 from read_tools.native.documents import HANDLERS as DOCUMENT_HANDLERS
@@ -181,6 +182,7 @@ def build_registry() -> HandlerRegistry:
         METRICS_HANDLERS,
         DB_HANDLERS,
         DOCUMENT_HANDLERS,
+        COMPUTE_HANDLERS,
     ):
         for handler_id, handler in handlers.items():
             registry.register(handler_id, handler)

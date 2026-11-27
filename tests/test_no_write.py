@@ -90,6 +90,7 @@ GENERATED_FIXTURE_TOOLS: Final[frozenset[str]] = frozenset(
         "sqlite_schema",
         "sqlite_table",
         "read_document",
+        "calculator",
     }
 )
 
