@@ -29,6 +29,7 @@ free of any dependency on the host's systemd or package manager.
 
 from __future__ import annotations
 
+import json
 import os
 import sqlite3
 from collections.abc import Mapping
@@ -40,7 +41,7 @@ import pytest
 from jsonschema import Draft202012Validator
 
 from read_tools.argv.git import GIT_DIFF_TOOL_NAME, GIT_LOG_TOOL_NAME, GIT_SHOW_TOOL_NAME
-from read_tools.catalog import Catalog, CatalogTool, load_catalog
+from read_tools.catalog import Catalog, CatalogError, CatalogTool, load_catalog
 from read_tools.cli import CatalogCommandRunner, build_registry
 from read_tools.envelope import Envelope, ErrorCode
 from read_tools.executor import (
@@ -548,3 +549,69 @@ def test_a_tool_without_a_returns_schema_is_skipped_in_strict_mode(
     envelope = executor.dispatch("read_file", {"path": str(TEXT_FILE)})
 
     assert envelope.ok is True
+
+
+# ---------------------------------------------------------------------------
+# Poisoned catalogs and injected values (v1.1 families)
+# ---------------------------------------------------------------------------
+
+
+def test_a_poisoned_catalog_refuses_an_unallowlisted_git_binary() -> None:
+    """A hand-edited git binary outside ``policy.binary_allowlist`` never loads."""
+    document = json.loads(CATALOG_PATH.read_text(encoding="utf-8"))
+    git_entry = next(tool for tool in document["tools"] if tool["name"] == GIT_LOG_TOOL_NAME)
+    git_entry["exec"]["binary"] = "bash"
+
+    with pytest.raises(CatalogError) as caught:
+        Catalog.from_document(document, expected_tool_count=23)
+
+    assert caught.value.code is ErrorCode.E_INVALID_CATALOG
+    assert caught.value.path.startswith("$.tools[")
+
+
+def test_an_injected_revision_is_refused_at_semantic_validation(
+    executor: Executor,
+    calls: dict[str, dict[str, Any]],
+) -> None:
+    """An option-shaped revision never reaches the git child (T-G1)."""
+    envelope = executor.dispatch(
+        GIT_SHOW_TOOL_NAME,
+        {
+            "repo_path": calls[GIT_SHOW_TOOL_NAME]["repo_path"],
+            "revision": "--output=/tmp/leak",
+        },
+    )
+
+    assert envelope.ok is False
+    assert envelope.error is not None
+    assert envelope.error.code is ErrorCode.E_INVALID_ARGUMENT
+    audit = executor.get_audit()[-1]
+    assert audit.stage == "semantic"
+    assert audit.validator == "git-revision"
+
+
+def test_an_injected_table_identifier_is_refused_at_semantic_validation(
+    executor: Executor,
+    calls: dict[str, dict[str, Any]],
+) -> None:
+    """A SQL fragment in ``table`` never becomes a statement (T-S2)."""
+    envelope = executor.dispatch(
+        SQLITE_TABLE_TOOL_NAME,
+        {**calls[SQLITE_TABLE_TOOL_NAME], "table": '"; DROP TABLE items; --'},
+    )
+
+    assert envelope.ok is False
+    assert envelope.error is not None
+    assert envelope.error.code is ErrorCode.E_INVALID_ARGUMENT
+    audit = executor.get_audit()[-1]
+    assert audit.stage == "semantic"
+    assert audit.validator == "table-identifier"
+
+
+def test_the_shipped_catalog_final_tool_count_is_23() -> None:
+    """Acceptance criterion 1: exactly the sixteen v1 tools plus the seven v1.1 ones."""
+    catalog = load_catalog(CATALOG_PATH, cwd=str(REPO_ROOT))
+
+    assert len(catalog.tools) == 23
+    assert len(catalog.tool_names) == 23
+    assert all(tool.read_only is True for tool in catalog.tools)

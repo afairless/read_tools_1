@@ -14,6 +14,10 @@ audit hook cannot be removed). The probe:
 * records every ``subprocess.Popen`` event so the parent can assert the argv
   was a list, and every shell/exec event so the parent can assert none
   happened;
+* appends the parent's generated-fixture directory (a git repository, a WAL
+  SQLite database and a Markdown document under ``tmp_path``) to the loaded
+  policy's allowed roots, so the 23-tool matrix actually reaches the handlers
+  instead of being refused as outside the sandbox;
 * optionally performs one deliberate write, which is how the parent proves the
   hook is live and the baseline filter fails closed.
 
@@ -26,8 +30,8 @@ Usage::
 
     python tests/no_write_probe.py '<json-spec>'
 
-The JSON spec keys are ``src``, ``repo``, ``catalog``, ``calls``, ``baseline``
-and ``selftest_write``.
+The JSON spec keys are ``src``, ``repo``, ``catalog``, ``generated_root``,
+``calls``, ``baseline`` and ``selftest_write``.
 """
 
 from __future__ import annotations
@@ -35,6 +39,7 @@ from __future__ import annotations
 import json
 import os
 import sys
+from dataclasses import replace
 from typing import Any, Final
 
 #: Audit events that mutate filesystem metadata or content directly.
@@ -199,7 +204,22 @@ def _run(spec: dict[str, Any]) -> dict[str, Any]:
     from read_tools.catalog import load_catalog
     from read_tools.cli import build_executor
 
-    catalog = load_catalog(spec["catalog"])
+    catalog = load_catalog(spec["catalog"], cwd=spec["repo"])
+    # The generated repository, database and document live under tmp_path,
+    # which is deliberately outside the shipped allowed roots (plan §12.4).
+    # Adding it here lets every tool in the matrix reach its handler, so a
+    # refused call cannot make the proof vacuous.
+    generated_root = spec.get("generated_root")
+    if generated_root is not None:
+        if not isinstance(generated_root, str):
+            raise TypeError("generated_root must be a string or None")
+        catalog = replace(
+            catalog,
+            policy=replace(
+                catalog.policy,
+                allowed_roots=(*catalog.policy.allowed_roots, generated_root),
+            ),
+        )
     executor = build_executor(catalog)
     calls: dict[str, dict[str, Any]] = {}
     for name, arguments in spec["calls"].items():

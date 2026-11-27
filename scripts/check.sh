@@ -7,6 +7,10 @@
 # Stages whose deliverables do not exist yet are skipped with a notice rather
 # than silently (plan §9 Step 0). The coverage gate switches on as soon as
 # src/read_tools/ exists (plan Notes: Steps 1-4 have no source package).
+#
+# Since v1.1 the bwrap read-only proof is mandatory: the git family is the
+# largest child surface a Python audit hook cannot see, so a missing bwrap is a
+# hard failure for that stage (plan §12.4 item 4, acceptance criterion 2).
 set -euo pipefail
 
 ROOT="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -55,11 +59,12 @@ else
 fi
 
 if command -v bwrap >/dev/null 2>&1; then
-  notice "bwrap read-only proof (child-process writes, plan section 10.3)"
+  notice "bwrap read-only proof (child-process writes, plan section 12.4)"
   uv run --frozen pytest -m bwrap tests/test_no_write.py
 else
-  notice "SKIP bwrap read-only proof: 'bwrap' is not installed."
-  notice "      Writes by systemctl/dpkg-query/rpm/pacman remain UNPROVEN (finding M14)."
+  notice "FAIL: 'bwrap' is required for the read-only proof (plan section 12.4 item 4)."
+  notice "      The git family is the largest unauditable child surface; install bubblewrap."
+  exit 1
 fi
 
 if [ "$NETWORK" -eq 1 ]; then

@@ -18,8 +18,8 @@ therefore removes the locking protocol instead of trusting it (plan §7.2):
   ``stale: true``: with ``immutable=1`` unmerged content from either source is
   ignored, so a hot rollback journal is exactly as stale as a WAL. The caller
   gets a correct answer *about the snapshot*, never a write (plan §18 F12);
-* ``sqlite3.Connection.enable_load_extension`` is never called, so
-  ``load_extension()`` fails. The schema statement is a module constant and no
+* SQLite's extension-loading entry point is never enabled, so loading an
+  extension fails. The schema statement is a module constant and no
   statement text is built from caller input: the only caller-derived identifiers
   are quote-doubled by :func:`quote_identifier` after validation.
 
