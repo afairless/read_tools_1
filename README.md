@@ -36,6 +36,20 @@ refused with `E_INVALID_CATALOG`.
 - Python 3.12
 - [`uv`](https://docs.astral.sh/uv/) for the pinned environment and `uv.lock`
 
+### Dependencies
+
+- [`jsonschema`](https://pypi.org/project/jsonschema/) — validates the catalog
+  document against `tools/toolfile.schema.json`.
+- [`pypdf`](https://pypi.org/project/pypdf/) `7.2.0` (BSD-3-Clause,
+  <https://github.com/py-pdf/pypdf>) — the only PDF parser, used solely by
+  `read_document`. It is pinned to an exact version in `pyproject.toml`, resolved
+  once in `uv.lock`, and treated as an untrusted-input parser (plan §7.4):
+  encrypted documents are refused, pages are capped, and the deadline is checked
+  between pages. `pip-audit` covers it under `bash scripts/check.sh --network`.
+
+DOCX, Markdown, SQLite, git and `decimal` are stdlib- or binary-backed; no other
+third-party package is added.
+
 The package is intentionally not installed as a distribution
 (`package = false` in `pyproject.toml`). For a module invocation, put `src/` on
 the import path; the example script bootstraps its own path.
