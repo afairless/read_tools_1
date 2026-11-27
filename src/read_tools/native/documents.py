@@ -54,12 +54,15 @@ from __future__ import annotations
 import io
 import json
 import os
+import re
 import stat
 import xml.etree.ElementTree as ElementTree
 import zipfile
 from collections.abc import Mapping, Sequence
 from pathlib import PurePosixPath
 from typing import Any, Final
+
+import pypdf
 
 from read_tools.envelope import ErrorCode, code_for_os_error
 from read_tools.executor import Deadline, DispatchContext, ExecutionError, HandlerResult
@@ -138,6 +141,11 @@ WORD_BREAK: Final = f"{{{WORD_NAMESPACE}}}br"
 
 #: Deadlines are checked between chunks of the XML walk, not every element.
 _DEADLINE_STRIDE: Final = 512
+
+#: The same control-character strip the argv reader applies to child output: every
+#: C0/C1 character except tab and newline. PDF text is third-party data too, so it
+#: gets the identical treatment (plan §7.4).
+_CONTROL_CHAR_RE: Final = re.compile(r"[\x00-\x08\x0b-\x1f\x7f-\x9f]")
 
 #: Declared ``returns`` schema for the catalog entry.
 READ_DOCUMENT_RETURNS: Final[Mapping[str, Any]] = {
@@ -317,21 +325,24 @@ def parse_frontmatter(text: str) -> tuple[dict[str, object] | None, str]:
 
 
 def read_document(context: DispatchContext) -> HandlerResult:
-    """Extract the text of one DOCX or Markdown document (plan §4.6).
+    """Extract the text of one DOCX, Markdown or PDF document (plan §4.6).
 
     The file is read once, through the same ``O_NOFOLLOW`` open and
     ``max_document_bytes`` refusal as the rest of the native family. Detection
-    then picks the extractor; a PDF is refused until the pinned parser lands in
-    the next step. The returned text is cut at ``max_chars`` and at
+    then picks the extractor: DOCX via ``zipfile`` + ``xml.etree``, Markdown via
+    UTF-8 + the frontmatter subset, PDF via the pinned ``pypdf`` parser (which
+    refuses encryption and is capped by ``max_pages`` and the deadline between
+    pages). The returned text is cut at ``max_chars`` and at
     ``max_output_bytes``; ``chars`` counts what is actually returned.
+
+    ``max_pages`` is ignored for DOCX and Markdown rather than refused: schema
+    defaults are applied before semantic validation, so "supplied" cannot be
+    distinguished and a rejection would refuse every non-PDF call (D16, F4).
     """
     arguments = context.arguments
     path = _string_argument(arguments, "path")
     max_chars = _bounded_int_argument(arguments, "max_chars", DEFAULT_MAX_CHARS, MAX_MAX_CHARS)
-    # ``max_pages`` is validated for the PDF path (D16). It is deliberately
-    # ignored here rather than refused: schema defaults are applied before
-    # semantic validation, so "supplied" cannot be distinguished (F4).
-    _bounded_int_argument(arguments, "max_pages", DEFAULT_MAX_PAGES, MAX_MAX_PAGES)
+    max_pages = _bounded_int_argument(arguments, "max_pages", DEFAULT_MAX_PAGES, MAX_MAX_PAGES)
     max_document_bytes = _positive_limit(
         context.limits, "max_document_bytes", DEFAULT_MAX_DOCUMENT_BYTES
     )
@@ -342,9 +353,15 @@ def read_document(context: DispatchContext) -> HandlerResult:
     document_format = detect_format(path, data)
 
     frontmatter: dict[str, object] | None = None
+    pages_total: int | None = None
+    pages_extracted: int | None = None
     if document_format == "pdf":
-        raise _unsupported("pdf_not_enabled", "pdf")
-    if document_format == "docx":
+        text, pages_total, pages_extracted = _extract_pdf(
+            data,
+            max_pages=max_pages,
+            deadline=context.deadline,
+        )
+    elif document_format == "docx":
         text = _extract_docx(data, context.deadline)
     else:
         frontmatter, text = _extract_markdown(data, context.deadline)
@@ -359,8 +376,8 @@ def read_document(context: DispatchContext) -> HandlerResult:
         "format": document_format,
         "chars": len(text),
         "truncated": truncated,
-        "pages_total": None,
-        "pages_extracted": None,
+        "pages_total": pages_total,
+        "pages_extracted": pages_extracted,
         "frontmatter": frontmatter,
         "text": text,
     }
@@ -416,6 +433,66 @@ def _read_document_bytes(path: str, *, max_document_bytes: int) -> bytes:
     finally:
         os.close(fd)
     return b"".join(chunks)
+
+
+def _extract_pdf(
+    data: bytes,
+    *,
+    max_pages: int,
+    deadline: Deadline | None,
+) -> tuple[str, int, int]:
+    """Extract PDF text page by page (plan §7.4).
+
+    ``pypdf`` is treated as an untrusted-input parser: encrypted documents are
+    refused rather than attempted, ``max_pages`` caps extraction, the deadline
+    is checked **between** pages, extracted text is control-character stripped
+    and any parser exception becomes ``E_PARSE_FAILED``
+    (``reason: pdf_extract_failed``) instead of a traceback. No annotations,
+    attachments, images, OCR or metadata fields are exposed.
+
+    Returns ``(text, pages_total, pages_extracted)``. A single pathological page
+    can still overrun the deadline: the cooperative clock cannot interrupt one
+    ``extract_text()`` call (residual risk R-D2).
+    """
+    try:
+        reader = pypdf.PdfReader(io.BytesIO(data))
+    except Exception as exc:  # the untrusted-parser boundary (plan §7.4)
+        raise ExecutionError(
+            ErrorCode.E_PARSE_FAILED,
+            reason="pdf_extract_failed",
+            detail="path",
+        ) from exc
+    if reader.is_encrypted:
+        raise _unsupported("encrypted_pdf", "pdf")
+    try:
+        pages_total = len(reader.pages)
+    except Exception as exc:  # the untrusted-parser boundary (plan §7.4)
+        raise ExecutionError(
+            ErrorCode.E_PARSE_FAILED,
+            reason="pdf_extract_failed",
+            detail="path",
+        ) from exc
+
+    pieces: list[str] = []
+    extracted = 0
+    for page in reader.pages[:max_pages]:
+        _check_deadline(deadline)
+        try:
+            page_text = page.extract_text() or ""
+        except Exception as exc:  # the untrusted-parser boundary (plan §7.4)
+            raise ExecutionError(
+                ErrorCode.E_PARSE_FAILED,
+                reason="pdf_extract_failed",
+                detail="path",
+            ) from exc
+        pieces.append(page_text)
+        extracted += 1
+    return _strip_control("\n".join(pieces)), pages_total, extracted
+
+
+def _strip_control(text: str) -> str:
+    """Remove every C0/C1 control character except tab and newline."""
+    return _CONTROL_CHAR_RE.sub("", text)
 
 
 def _extract_markdown(

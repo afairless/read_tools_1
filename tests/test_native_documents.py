@@ -30,6 +30,7 @@ from typing import Any
 
 import pytest
 from jsonschema import Draft202012Validator
+from pypdf import PdfWriter
 
 from read_tools.catalog import Catalog
 from read_tools.cli import build_registry
@@ -51,6 +52,7 @@ from read_tools.native.documents import (
     ZIP_MAX_ENTRY_BYTES,
     ZIP_MAX_TOTAL_BYTES,
     _check_zip_entries,
+    _strip_control,
     detect_format,
     parse_frontmatter,
     read_document,
@@ -307,16 +309,20 @@ def test_a_txt_document_is_refused_with_a_read_file_pointer(tmp_path: Path) -> N
     assert caught.value.reason == "use_read_file"
 
 
-def test_a_pdf_is_refused_until_the_pdf_step(tmp_path: Path) -> None:
-    """A valid PDF header is recognised, then refused for now (step 14 flips it)."""
+def test_pdf_support_is_enabled_and_a_malformed_pdf_is_parse_failed(tmp_path: Path) -> None:
+    """The PDF branch is wired: a header-only file is parsed, not refused as a format.
+
+    Before step 14 this call was ``E_UNSUPPORTED_FORMAT`` (``reason:
+    pdf_not_enabled``); with the pinned parser it reaches pypdf and fails there.
+    """
     path = tmp_path / "doc.pdf"
     path.write_bytes(b"%PDF-1.7\n%%EOF\n")
 
     with pytest.raises(ExecutionError) as caught:
         read_document(make_context(path))
 
-    assert caught.value.code is ErrorCode.E_UNSUPPORTED_FORMAT
-    assert caught.value.reason == "pdf_not_enabled"
+    assert caught.value.code is ErrorCode.E_PARSE_FAILED
+    assert caught.value.reason == "pdf_extract_failed"
 
 
 # ---------------------------------------------------------------------------
@@ -718,3 +724,145 @@ def test_reading_a_document_does_not_change_the_file_or_its_directory(
         before_stat.st_size,
         before_stat.st_mtime_ns,
     )
+
+
+# ---------------------------------------------------------------------------
+# PDF (v1.1 plan §7.4)
+# ---------------------------------------------------------------------------
+
+
+def build_text_pdf(path: Path, text: str = "Hello") -> Path:
+    """Write a minimal one-page PDF with one text run and return its path."""
+    stream = f"BT /F1 24 Tf 20 100 Td ({text}) Tj ET".encode()
+    objects = [
+        b"<< /Type /Catalog /Pages 2 0 R >>",
+        b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+        b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] "
+        b"/Contents 4 0 R /Resources << /Font << /F1 5 0 R >> >> >>",
+        b"<< /Length " + str(len(stream)).encode() + b" >>\nstream\n" + stream + b"\nendstream",
+        b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>",
+    ]
+    out = bytearray(b"%PDF-1.4\n")
+    offsets = []
+    for number, body in enumerate(objects, 1):
+        offsets.append(len(out))
+        out += f"{number} 0 obj\n".encode() + body + b"\nendobj\n"
+    xref = len(out)
+    out += f"xref\n0 {len(objects) + 1}\n".encode()
+    out += b"0000000000 65535 f \n"
+    for offset in offsets:
+        out += f"{offset:010d} 00000 n \n".encode()
+    out += (
+        f"trailer\n<< /Size {len(objects) + 1} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n"
+    ).encode()
+    path.write_bytes(bytes(out))
+    return path
+
+
+def build_blank_pdf(path: Path, pages: int) -> Path:
+    """Write a PDF with ``pages`` blank pages using pypdf's writer."""
+    writer = PdfWriter()
+    for _ in range(pages):
+        writer.add_blank_page(width=100, height=100)
+    with path.open("wb") as handle:
+        writer.write(handle)
+    return path
+
+
+def build_encrypted_pdf(path: Path) -> Path:
+    """Write a one-page encrypted PDF and return its path."""
+    writer = PdfWriter()
+    writer.add_blank_page(width=100, height=100)
+    writer.encrypt("secret")
+    with path.open("wb") as handle:
+        writer.write(handle)
+    return path
+
+
+def test_a_minimal_pdf_extracts_its_text(tmp_path: Path) -> None:
+    """The pypdf branch returns the page text and the page counters."""
+    path = build_text_pdf(tmp_path / "doc.pdf", "Hello")
+
+    result = read_document(make_context(path))
+
+    assert result.data["format"] == "pdf"
+    assert "Hello" in result.data["text"]
+    assert result.data["pages_total"] == 1
+    assert result.data["pages_extracted"] == 1
+    assert result.data["frontmatter"] is None
+    assert result.data["chars"] == len(result.data["text"])
+
+
+def test_an_encrypted_pdf_is_refused_not_attempted(tmp_path: Path) -> None:
+    """Encryption is reported as an unsupported format, never guessed at."""
+    path = build_encrypted_pdf(tmp_path / "secret.pdf")
+
+    with pytest.raises(ExecutionError) as caught:
+        read_document(make_context(path))
+
+    assert caught.value.code is ErrorCode.E_UNSUPPORTED_FORMAT
+    assert caught.value.reason == "encrypted_pdf"
+
+
+def test_a_truncated_pdf_is_parse_failed(tmp_path: Path) -> None:
+    """A cut file is a contained parser failure, not a traceback."""
+    path = build_text_pdf(tmp_path / "doc.pdf", "Hello")
+    data = path.read_bytes()
+    path.write_bytes(data[: len(data) // 2])
+
+    with pytest.raises(ExecutionError) as caught:
+        read_document(make_context(path))
+
+    assert caught.value.code is ErrorCode.E_PARSE_FAILED
+    assert caught.value.reason == "pdf_extract_failed"
+
+
+def test_pdf_magic_on_a_non_pdf_is_parse_failed(tmp_path: Path) -> None:
+    """``%PDF-`` on an ELF is magic-consistent but unparseable (T-D3)."""
+    path = tmp_path / "fake.pdf"
+    path.write_bytes(b"%PDF-\x7fELF\x02\x01\x01\x00" + b"\x00" * 128)
+
+    with pytest.raises(ExecutionError) as caught:
+        read_document(make_context(path))
+
+    assert caught.value.code is ErrorCode.E_PARSE_FAILED
+    assert caught.value.reason == "pdf_extract_failed"
+
+
+def test_max_pages_caps_extraction_but_reports_the_total(tmp_path: Path) -> None:
+    """A 250-page document with ``max_pages=200`` extracts 200 pages."""
+    path = build_blank_pdf(tmp_path / "many.pdf", 250)
+
+    result = read_document(make_context(path, max_pages=200))
+
+    assert result.data["pages_total"] == 250
+    assert result.data["pages_extracted"] == 200
+    assert result.data["format"] == "pdf"
+
+
+def test_max_pages_is_ignored_for_markdown(tmp_path: Path) -> None:
+    """A non-PDF call keeps its ``pages_*`` fields null (D16)."""
+    path = build_markdown(tmp_path / "doc.md", "body")
+
+    result = read_document(make_context(path, max_pages=1))
+
+    assert result.data["format"] == "markdown"
+    assert result.data["pages_total"] is None
+    assert result.data["pages_extracted"] is None
+
+
+def test_pdf_text_is_cut_at_max_chars_like_every_other_format(tmp_path: Path) -> None:
+    """The truncation contract is format-independent (plan §4.6)."""
+    path = build_text_pdf(tmp_path / "doc.pdf", "Hello")
+
+    result = read_document(make_context(path, max_chars=2))
+
+    assert result.data["truncated"] is True
+    assert result.data["chars"] == 2
+
+
+def test_control_characters_are_stripped_but_tab_and_newline_survive() -> None:
+    """PDF text gets the same C0/C1 strip as argv child output (plan §7.4)."""
+    stripped = _strip_control("a\tb\nc\x00d\x08e\x0bf\x1fg\x7fh\x9fi")
+
+    assert stripped == "a\tb\ncdefghi"
