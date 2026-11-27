@@ -12,7 +12,7 @@ historical reference and is never imported or executed.
 
 ## What ships
 
-The v1 catalog contains exactly 16 tools, all `read_only: true`:
+The catalog contains exactly 23 tools, all `read_only: true`:
 
 | Family | Tools | Kind |
 | --- | --- | --- |
@@ -20,10 +20,24 @@ The v1 catalog contains exactly 16 tools, all `read_only: true`:
 | Search and discovery | `find_paths`, `search_text`, `command_available` | native |
 | Config and state inspection | `list_env_names`, `read_env_var`, `service_status`, `list_installed_packages` | native / argv |
 | System and process metrics | `disk_usage`, `memory_usage`, `load_average`, `list_processes` | native |
+| Version control (v1.1) | `git_log`, `git_diff`, `git_show` | argv |
+| Database (v1.1) | `sqlite_schema`, `sqlite_table` | native |
+| Documents (v1.1) | `read_document` | native |
+| Compute (v1.1) | `calculator` | native |
 
 "Native" means the handler runs in-process. "argv" means the executor runs one
 fixed, allowlisted binary from a catalog template; there is no shell and no
 caller-supplied command.
+
+The seven v1.1 tools are additive under `schema_version` `1.1.0` (plan v1.1
+§4). The git family renders `base + closed_append_set`, opens the repository
+through `exec.cwd_slot`, and closes the pager, external-diff, textconv,
+fsmonitor, config-chain and prompt doors with fixed argv tokens and a fixed
+child environment. The SQLite family opens `file:…?mode=ro&immutable=1`, so no
+`-wal`/`-shm`/journal sidecar and no lock is created. `read_document` extracts
+DOCX, Markdown and PDF text with inflation caps and a 16 MiB file cap. The
+calculator walks a closed AST over 34-digit decimals; no name outside its fixed
+table resolves.
 
 The checked-in document declares `schema_version` `1.1.0`. The loader implements
 that minor version: a `1.0.x` catalog still loads but logs a minor-version
@@ -166,15 +180,18 @@ bash scripts/check.sh --network   # also runs pip-audit
 
 `scripts/check.sh` runs, in order, `ruff check`, `ruff format --check`,
 `pyright`, `pytest` (with the `--cov-fail-under=95` gate), the catalog linter,
-and — when `bwrap` is installed — the child-process read-only proof. Stages
-whose deliverables are not present are skipped with a printed notice.
+and the child-process read-only proof. The `bwrap` proof is **mandatory** since
+v1.1: the git family is the largest child surface a Python audit hook cannot
+observe, so a missing `bwrap` is a hard failure for that stage (plan v1.1
+§12.4 item 4). Stages whose deliverables are not present are skipped with a
+printed notice.
 
 The default gate is network-free. `pip-audit` needs the advisory database, so
 it is opt-in via `--network`; a clean checkout can still be verified offline.
 
 ## Adding a tool safely
 
-The v1 catalog is pinned to exactly 16 tools. Adding a 17th tool to the shipped
+The catalog is pinned to exactly 23 tools. Adding a 24th tool to the shipped
 catalog is a versioned catalog change, not a casual edit: update
 `EXPECTED_TOOL_COUNT`, the expected tool list in `tests/test_tools_json.py`,
 and the plan-derived expectations as well as the steps below. A host that
@@ -204,9 +221,9 @@ Checklist for a new tool:
    Collecting tools must populate `meta.skipped` and `meta.errors`.
 5. **Keep argv templates fixed.** For an argv tool, put the binary in
    `policy.binary_allowlist`, place `--` before the only substituted slot, use
-   `cwd: "/"`, `stdin: "devnull"`, and an explicit `env` that is exactly
-   `child_env` plus reviewed extras. The runner re-checks the template before
-   spawning.
+   `cwd: "/"` (or a reviewed `cwd_slot`), `stdin: "devnull"`, and an explicit
+   `env` that is exactly `child_env` plus reviewed extras. The runner re-checks
+   the template before spawning.
 6. **Add tests.** Cover the handler directly, exercise the `returns` contract
    under strict mode, add a representative call to
    `tests/test_integration.py` and `tests/test_no_write.py`, and update the
@@ -221,6 +238,34 @@ The catalog is checked directly with:
 ```bash
 uv run --frozen python tools/lint_catalog.py tools/tools.json
 ```
+
+## Validators and `exec.cwd_slot`
+
+Every parameter's `x-validator` resolves to one implementation in
+`src/read_tools/validate.py`. An unknown name makes the loader refuse the
+catalog, so a host cannot silently skip a rule. The closed set:
+
+| Validator | Used for | Rule (summary) |
+| --- | --- | --- |
+| `sandboxed-path` | files and directories | path-policy walk; no symlink component, no denial match |
+| `glob-pattern` | glob/search parameters | the plan §7.2 glob grammar; no `..` escape |
+| `systemd-unit-name` | `service_status.unit` | restricted character set and length |
+| `env-name` | environment names | `[A-Za-z_][A-Za-z0-9_]*`, length-capped |
+| `bounded-int` | counts, limits, offsets | integer within the schema's inclusive bounds; booleans refused |
+| `query-string` | search text, calculator input | length-capped text; no control characters |
+| `enum-token` | closed enumerations | must be a member of the schema's `enum` |
+| `git-revision` (v1.1) | `git_log`/`git_show.revision` | 1–128 chars from `[A-Za-z0-9._~^@/-]`, must start with `[A-Za-z0-9_]`, no `..`, `//`, `:` or `.lock`; a leading `-` is impossible |
+| `repo-relative-path` (v1.1) | `git_diff.path` | relative, no empty/`.`/`..` segment, no `\`, control character, whitespace or pathspec glob (`* ? [ ]`), no segment starting with `-` |
+| `table-identifier` (v1.1) | SQLite table and column names | `^[A-Za-z_][A-Za-z0-9_]{0,63}$`; validated, existence-checked, then quote-doubled |
+
+**`exec.cwd_slot`.** An argv tool normally runs with `cwd="/"`. A tool that
+must run *inside* a validated directory declares `exec.cwd_slot: "<param>"`
+instead of a literal `cwd`. The named parameter must be a **required**
+`sandboxed-path` parameter of the same tool; `cwd` and `cwd_slot` are mutually
+exclusive; the loader, the linter (`L_CWD_SLOT_INVALID`) and the runner all
+enforce the shape. `BoundedCommandRunner` re-validates the value and `lstat`s it
+as a directory before spawning. No caller value becomes an argv slot, so the
+"`--` before every substituted slot" rule keeps its full force.
 
 ## Dropped capabilities (plan §6.1)
 
@@ -239,27 +284,31 @@ This is a deliberate capability-for-guarantee trade: an agent cannot see mount
 points, network interfaces, or listening sockets in v1. Plan §17 records what
 would restore them (Landlock or `openat2`), and that work is a separate plan.
 
-## Residual risks (plan §16)
+## Residual risks (plan v1 §16, plan v1.1 §15)
 
-1. **Hardlinks.** Denial is path-based. A hardlink inside an allowed root to a
-   denied inode is not detected. Kernel-enforced Landlock is deferred.
-2. **Blocking syscalls.** A single blocking syscall cannot be interrupted by
-   `deadline_seconds`: `statvfs` on a hung mount, NSS lookups, and some sysfs
-   reads can outlive the cooperative deadline. Mitigations are `O_NONBLOCK` on
-   opens, `resolve_names: false` by default, and no `/sys` root.
-3. **Child-process behaviour.** A Python audit hook cannot observe writes made
-   by `systemctl`, `rpm`, `dpkg-query`, or `pacman`. The optional `bwrap` job is
-   the only end-to-end proof; when `bwrap` is absent, `scripts/check.sh` prints
-   a loud skip notice and those writes remain unproven.
-4. **Denylist completeness.** Pattern-based secret denial is best-effort. It
-   cannot anticipate every secret-bearing path or environment name;
-   `read_env_var` additionally refuses `_FILE`-suffixed names and values that
-   are readable paths under a deny pattern.
-5. **Lost capability.** No mount, interface, or listening-socket visibility in
-   v1, as described above.
-6. **No behavioural portability.** A non-Python consumer must reimplement the
-   path validator and the glob matcher; this project's tests do not cover that
-   consumer's implementation.
+| ID | Risk |
+| --- | --- |
+| R-H1 | **Hardlinks.** Denial is path-based; a hardlink inside an allowed root to a denied inode is not detected. Kernel-enforced Landlock is deferred. |
+| R-B1 | **Blocking syscalls.** A single blocking syscall cannot be interrupted by `deadline_seconds` (`statvfs` on a hung mount, NSS lookups, some sysfs reads). Mitigations: `O_NONBLOCK`, `resolve_names: false`, no `/sys` root. |
+| R-C0 | **Child-process behaviour.** A Python audit hook cannot observe writes made by a child. The `bwrap` read-only proof is now mandatory (v1.1 §12.4), but it proves behaviour on *this* host, not an arbitrary one. |
+| R-DN | **Denylist completeness.** Pattern-based secret denial is best-effort; `read_env_var` additionally refuses `_FILE`-suffixed names and readable paths under a deny pattern. |
+| R-LC | **Lost capability.** No mount, interface, or listening-socket visibility, as described above. |
+| R-NP | **No behavioural portability.** A non-Python consumer must reimplement the path validator, the glob matcher, the three v1.1 validators and the git append rules; this project's tests do not cover that consumer. |
+| R-G1 | **The git child is not path-sandboxed.** It can read any file the invoking user can, including outside `allowed_roots`. The controls bound *which program* runs, not which files it opens. |
+| R-G2 | **Repo-local configuration is still parsed.** `include.path` chains and future config knobs could acquire side effects; §7.1 closes the known execution doors and removes `HOME`, but it is a denylist, not a sandbox. |
+| R-G3 | **Upward repository discovery.** If `repo_path` is a subdirectory of a checkout, git finds the enclosing `.git` even though that directory was not validated. The `.git` presence check mitigates the common case. |
+| R-G4 | **`GIT_CONFIG_GLOBAL` needs git >= 2.32.** An older git ignores it and falls back to the passwd-derived home's `.gitconfig`; `GIT_CONFIG_NOSYSTEM=1` and the §7.1 argv tokens still bound the result. |
+| R-G5 | **`git diff` rewrites a stat-stale index.** `--no-optional-locks` and `GIT_OPTIONAL_LOCKS=0` keep the index untouched while its cached stat data matches the worktree. A repository copied, restored or touched outside git forces a refresh on the next `git diff`, and no fixed argv token prevents it. **This is why the read-only proof builds its repository instead of copying one.** |
+| R-S1 | **Stale reads.** `immutable=1` ignores unmerged WAL content; `stale: true` reports it, but a caller that ignores the flag can act on an outdated snapshot. |
+| R-S2 | **Validation/open race (TOCTOU).** The path validated by policy and the path SQLite opens are separate operations; a concurrent writer with directory permissions could substitute the file. No fd-passing API exists. |
+| R-S3 | **`sqlite_master` is hidden, not protected.** Names beginning `sqlite_` are filtered from the listing; such a table is still physically present, which is a property of the format. |
+| R-D1 | **PDF parsing is a large attack surface.** `pypdf` exceptions are contained (`E_PARSE_FAILED`), but a parser bug runs in the caller's process with the caller's privileges. |
+| R-D2 | **The deadline cannot interrupt a single page.** It is checked between pages; one pathological page can overrun it. |
+| R-D3 | **DOCX text is partial by design.** Headers, footers, footnotes, comments, tracked changes and images are not extracted. |
+| R-D4 | **Markdown frontmatter is a subset.** Nested YAML, multi-line values, anchors and type coercion are unsupported; a document using them yields string values or `null`. |
+| R-C1 | **`calculator` cost is bounded, not constant.** `Decimal` with `prec=34` and an exponent cap of 1000 bounds work, but a chain of near-limit exponentiations is measurably slow. |
+| R-C2 | **`calculator` is not a CAS.** It performs 34-digit decimal arithmetic; it does not simplify, factor or solve. |
+| R-N1 | **No behavioural portability (v1.1).** A non-Python host must reimplement `git-revision`, `repo-relative-path`, `table-identifier` and the git append rules from plan §3.2 and §6. |
 
 ## Denied-path glob semantics
 

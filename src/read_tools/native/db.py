@@ -31,6 +31,14 @@ policy walk and this module's ``os.open`` in principle, but no file-descriptor
 passing exists in the API (R-S2); an adversarial database can still make SQLite
 spend time parsing its schema, bounded only by ``max_tables`` and the
 cooperative deadline (T-S5).
+
+Provenance: the ``mode=ro`` URI idea, the row-cap discipline and the table
+listing intent are adapted from OpenJarvis 1.0.5.dev257+g556ddf3
+(``tools/db_query.py``, SQLite branch, and ``tools/knowledge_sql.py``;
+Apache-2.0). Its ``SELECT``-prefix keyword regex is rejected as a security
+boundary; free-form SQL is removed entirely (plan v1.1 §7.2, D6), and the
+``immutable=1`` open, header verification and identifier quoting are this
+plan's own.
 """
 
 from __future__ import annotations

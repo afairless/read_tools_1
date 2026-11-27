@@ -80,10 +80,12 @@ being parsed misaligned. Git's author and committer lines cannot contain a
 newline and ``%s`` is by definition the first line of the message, so the line
 grouping itself is exact.
 
-Provenance: the capability was selected after a read-only review of OpenJarvis
-1.0.5.dev257+g556ddf3 (Apache-2.0); v1.1 plan §9 records what was taken and what
-was rejected. Nothing is copied from that project: this module is written
-against the plan's own template and policy.
+Provenance: the tool set and the ``--``-before-path habit are adapted from
+OpenJarvis 1.0.5.dev257+g556ddf3 (``tools/git_tool.py`` and the Rust builtin
+``git_tools.rs``; Apache-2.0). Its inherited environment, unvalidated count and
+reachable external-diff/textconv path are rejected, and ``git_status`` is
+excluded because it writes the index. Nothing is copied: this module is written
+against the plan's own template and policy (v1.1 plan §9).
 """
 
 from __future__ import annotations
