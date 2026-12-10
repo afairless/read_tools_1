@@ -12,7 +12,11 @@ the parts a reviewer would otherwise have to re-check by hand:
 * the README documents all six model projections, their payload shapes, the
   Gemini ``additionalProperties`` loss and the remaining executor enforcement,
   and its projection snippet executes as written (model projections plan §10);
-* every projection module names the plan sections it implements.
+* every projection module names the plan sections it implements;
+* the README documents the committed provider spec artifacts, the ``export``
+  subcommand, both manifest digests, the pinned ``cwd`` and exit status ``3``,
+  and its read-only ``--check`` snippet executes as written without writing
+  (export plan §9.4, §10, acceptance criterion 12).
 """
 
 from __future__ import annotations
@@ -21,6 +25,7 @@ import importlib
 import pkgutil
 import re
 import runpy
+import subprocess
 from collections.abc import Iterator
 from pathlib import Path
 from types import ModuleType
@@ -38,10 +43,12 @@ from read_tools.native.env import HANDLERS as ENV_HANDLERS
 from read_tools.native.files import HANDLERS as FILES_HANDLERS
 from read_tools.native.metrics import HANDLERS as METRICS_HANDLERS
 from read_tools.native.search import HANDLERS as SEARCH_HANDLERS
+from read_tools.projections import PROVIDERS
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 README_PATH = REPO_ROOT / "README.md"
 CATALOG_PATH = REPO_ROOT / "tools" / "tools.json"
+SPECS_DIR = REPO_ROOT / "specs"
 
 #: Modules whose capability was adapted from OpenJarvis (plan §9). Each must
 #: name the plan section and the upstream source in its module docstring.
@@ -105,6 +112,36 @@ README_MODEL_PROJECTION_TOKENS = (
     "`x-`-clean",
 )
 
+#: The generated artifact surface the README must carry (export plan §10,
+#: acceptance 12): the section, the command, the three options, both digests,
+#: the manifest fields, the pinned cwd, the Gemini wrapper, the no-transport
+#: statement and the drift exit status.
+README_SPEC_EXPORT_TOKENS = (
+    "### Generated provider specs",
+    "read-tools export",
+    "`--provider`",
+    "`--out`",
+    "`--check`",
+    "export --check",
+    "exits `0`",
+    "exit status `3`",
+    "`format_version`",
+    "`generator`",
+    "`export_cwd`",
+    "`catalog.sha256`",
+    "`payloads_sha256`",
+    "`catalog.schema_version`",
+    "`catalog.tool_count`",
+    "declaration_count",
+    '`cwd="/"`',
+    "annotation-only",
+    '`{"tools": [<file content>]}`',
+    "No MCP server and no transport ship",
+)
+
+#: The seven committed artifacts the README must name.
+SPEC_FILENAMES = (*(f"{provider}.json" for provider in PROVIDERS), "manifest.json")
+
 #: Every projection module names the plan sections it implements.
 PROJECTION_MODULES = (
     "read_tools.projections",
@@ -130,6 +167,27 @@ def model_projection_section() -> str:
     match = re.search(r"(?ms)^### Model projections\n(?P<body>.*?)(?=^### |^## )", readme())
     assert match is not None, "README has no Model projections section"
     return match.group("body")
+
+
+def spec_export_section() -> str:
+    """Return the body of the README's ``### Generated provider specs`` section."""
+    match = re.search(r"(?ms)^### Generated provider specs\n(?P<body>.*?)(?=^### |^## )", readme())
+    assert match is not None, "README has no Generated provider specs section"
+    return match.group("body")
+
+
+def layout_section() -> str:
+    """Return the body of the README's ``## Layout`` section."""
+    match = re.search(r"(?ms)^## Layout\n(?P<body>.*)\Z", readme())
+    assert match is not None, "README has no Layout section"
+    return match.group("body")
+
+
+def specs_tree_snapshot() -> dict[str, bytes]:
+    """Return every committed artifact's bytes, keyed by repository-relative path."""
+    return {
+        str(path.relative_to(REPO_ROOT)): path.read_bytes() for path in sorted(SPECS_DIR.iterdir())
+    }
 
 
 def source_modules() -> Iterator[ModuleType]:
@@ -271,3 +329,48 @@ def test_readme_model_projection_snippet_runs(
     payload = namespace["payload"]
     assert isinstance(payload, list)
     assert len(payload) == 23
+
+
+def test_readme_documents_the_generated_spec_surface() -> None:
+    """The export section names the command, the options and both digests."""
+    text = readme()
+    for token in README_SPEC_EXPORT_TOKENS:
+        assert token in text, token
+
+
+def test_readme_names_every_committed_spec_file() -> None:
+    """Acceptance 12: all seven artifacts are documented by name."""
+    text = readme()
+    for filename in SPEC_FILENAMES:
+        assert f"specs/{filename}" in text, filename
+
+
+def test_readme_layout_names_the_specs_directory() -> None:
+    """Acceptance 12: the layout block points at the artifact directory."""
+    assert "specs/" in layout_section()
+
+
+def test_readme_export_check_snippet_runs_read_only() -> None:
+    """Acceptance 12: the documented CI command runs as written, writing nothing."""
+    snippets = [
+        snippet
+        for snippet in re.findall(r"```bash\n(.*?)```", spec_export_section(), re.DOTALL)
+        if "export --check" in snippet
+    ]
+    assert len(snippets) == 1
+    before = specs_tree_snapshot()
+    readme_before = README_PATH.read_bytes()
+
+    completed = subprocess.run(
+        ["bash", "--noprofile", "--norc", "-c", snippets[0].strip()],
+        cwd=REPO_ROOT,
+        capture_output=True,
+        text=True,
+        timeout=600,
+        check=False,
+    )
+
+    assert completed.returncode == 0, completed.stderr
+    assert completed.stdout == ""
+    assert specs_tree_snapshot() == before
+    assert README_PATH.read_bytes() == readme_before

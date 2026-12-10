@@ -193,6 +193,90 @@ as aliases for the chat-completions adapter. Their output is now `x-`-clean, so
 it differs from the pre-fix payload only by removed private keys (plan §5.1,
 §7).
 
+### Generated provider specs
+
+The projections above exist only inside a Python process. A harness that speaks
+JSON, or that loads tool declarations at boot without Python on its path, reads
+the committed artifacts in [`specs/`](specs/) instead. They are produced by a
+build command and never on a dispatch path: the exporter
+(`src/read_tools/export.py`) is deliberately not re-exported from
+`read_tools/__init__.py`, so no host import can write a file by accident (export
+plan E4, E5). `specs/` is committed, not gitignored: a payload change is a
+reviewable diff of exactly what a model would see (E2).
+
+The command is `read-tools export`; in this checkout run it as a module. Write a
+scratch copy first (drop `--out` to regenerate the committed `specs/` tree):
+
+```bash
+PYTHONPATH=src uv run --frozen python -m read_tools.cli export --out /tmp/read-tools-specs
+```
+
+| Option | Default | Behaviour |
+| --- | --- | --- |
+| `--provider` | `all` | `all` writes the six payloads plus `manifest.json`. A single name writes only that file and never touches the manifest: a one-entry manifest would misrepresent the set, so a partial write is a debugging convenience and a full export is the release step (E15). |
+| `--out` | `specs` | Output directory; the seven fixed filenames are written into it. Created when absent for a write, never for `--check`. Relative paths resolve against the process directory. |
+| `--check` | off | Compare instead of write. Writes nothing and creates no directory. |
+
+CI runs the read-only form. This is the exact snippet the documentation test
+executes:
+
+```bash
+PYTHONPATH=src uv run --frozen python -m read_tools.cli export --check
+```
+
+`--check` exits `0` when the tree is fresh and uses exit status `3` for drift,
+reporting one `export: <file>: missing`, `export: <file>: content differs` or
+`export: <entry>: unexpected` line on stderr. Comparison is byte-level, so even
+a whitespace-only hand edit is drift. `missing` and `content differs` cover only
+the file selected by `--provider`, while `unexpected` always uses the full
+expected set, so a partial check of a complete tree never reports a false
+finding (E14). A `--provider` write leaves the manifest stale by design and a
+full `--check` reports it. A catalog load failure, a projection refusal or an
+unsafe output target exits `2`, prints one `export:` line and leaves the
+directory exactly as it was (E8, E11).
+
+| File | Shape |
+| --- | --- |
+| [`specs/openai_chat.json`](specs/openai_chat.json) | `[{type: "function", function: {name, description, parameters}}]` |
+| [`specs/openai_responses.json`](specs/openai_responses.json) | `[{type: "function", name, description, parameters}]` (flat) |
+| [`specs/anthropic.json`](specs/anthropic.json) | `[{name, description, input_schema}]` |
+| [`specs/gemini.json`](specs/gemini.json) | `{functionDeclarations: [{name, description, parameters}]}` |
+| [`specs/bedrock.json`](specs/bedrock.json) | `[{toolSpec: {name, description, inputSchema: {json: parameters}}}]` |
+| [`specs/mcp.json`](specs/mcp.json) | `[{name, title, description, inputSchema, outputSchema, annotations}]` |
+| [`specs/manifest.json`](specs/manifest.json) | Identity and inventory: two digests plus a provider-to-file table (below) |
+
+Each file is one whole-catalog payload in `PROVIDERS` order, equal to the
+projection output serialised with `indent=2`, adapter key order and exactly one
+trailing newline; there are no per-tool files. `gemini.json` is the one mapping
+rather than a list, so a host wraps it as `{"tools": [<file content>]}` — the
+outer `{"tools": [...]}` request shape stays the caller's, exactly as the
+projection section notes (plan v1 §5.4).
+
+`specs/manifest.json` carries no filesystem path, timestamp or commit id: its
+identity is the two digests and freshness is `--check` (E7, E13).
+
+| Field | What it records |
+| --- | --- |
+| `format_version` | `1` for this layout. Bumps on a filename-rule change or any byte-affecting rendering change, so a host can refuse an artifact it does not understand (E16). |
+| `generator` | `"read_tools.export"`, the emitter — not a version, because the package is not installed as a distribution. |
+| `export_cwd` | `"/"`, making the pinned cwd below visible in the artifact. |
+| `catalog.sha256` | SHA-256 of the raw `tools/tools.json` bytes: proves the set was generated from your checkout's catalog bytes without importing Python. It does **not** cover the projection code, so it alone would still match after an adapter change. |
+| `payloads_sha256` | SHA-256 over the six rendered payloads in `PROVIDERS` order: proves the set itself is complete and adapter-current, catching a stale single file, a half-copied tree or adapter drift that `catalog.sha256` would miss. |
+| `catalog.schema_version` | `"1.1.0"`, so a host can refuse a set generated from an incompatible catalog major. |
+| `catalog.tool_count` | `23`, so a truncated set is detectable. |
+| `providers.<name>.file`, `providers.<name>.declaration_count` | `"<name>.json"` and `23`: an explicit file mapping instead of a naming convention, and detection of an adapter that silently drops a declaration. |
+
+The exporter pins `cwd="/"`, so `disk_usage.path.default` in the artifacts is `/`
+rather than the directory the export ran from, and `export_cwd` records the
+choice. This changes no behaviour: a JSON Schema `default` is annotation-only in
+this executor, which re-derives defaults from the catalog it loads at dispatch
+time. A host that wants its own `{cwd}` should project at runtime
+(`project_tools`) instead of reading `specs/`.
+
+No MCP server and no transport ship: these are declaration payloads only, so
+serving an MCP `tools/list` result, speaking JSON-RPC, or calling a provider
+endpoint is the host's job (plan v1 §12).
+
 ### Offline example
 
 [`examples/load_and_call.py`](examples/load_and_call.py) reproduces the
@@ -390,6 +474,7 @@ first, then re-run the path-policy tests.
 ```text
 src/read_tools/      # reference executor: catalog, policy, validators, handlers
 tools/               # catalog document, JSON Schema, catalog linter
+specs/               # generated provider spec artifacts (see "Generated provider specs")
 examples/            # offline load-and-call example
 scripts/check.sh     # verification gate
 tests/               # pytest suite and fixtures

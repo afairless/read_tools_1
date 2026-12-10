@@ -19,6 +19,12 @@ public API is re-exported here so host programs import from one place:
     >>> from read_tools import Envelope, ErrorCode
     >>> Envelope.failure("read_file", ErrorCode.E_PATH_REFUSED).to_dict()["error"]["code"]
     'E_PATH_REFUSED'
+
+The provider spec exporter (:mod:`read_tools.export`) is a build tool rather
+than part of this runtime API: it is intentionally not re-exported here (export
+plan E5), so a host that imports this package never inherits a
+filesystem-writing function by accident. Generate or verify ``specs/`` with the
+``export`` subcommand of :mod:`read_tools.cli` instead.
 """
 
 from __future__ import annotations
