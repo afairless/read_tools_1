@@ -14,9 +14,12 @@ cannot pass by omission:
   recorded as dropped, never silently forgotten.
 * the tables are immutable and are defined exactly once (D13): the package
   re-exports the same objects, it does not copy them.
+* the ``openai_chat`` adapter emits the chat-completions envelope, strips every
+  private key from the shipped catalog and re-raises a context-free refusal
+  with ``provider`` and ``tool_name`` filled in (§5.1, §9.2).
 
-Catalog-against-table drift (§6.3) and the provider payload shapes (§9.2) are
-asserted by the steps that add ``public_schema`` and the adapters.
+Catalog-against-table drift (§6.3) and the remaining provider payload shapes
+arrive with the steps that add those adapters.
 """
 
 from __future__ import annotations
@@ -24,6 +27,7 @@ from __future__ import annotations
 import copy
 import json
 from collections.abc import Mapping, MutableMapping
+from pathlib import Path
 from typing import Any, Final, cast
 
 import pytest
@@ -31,14 +35,18 @@ from hypothesis import given, settings
 from hypothesis import strategies as st
 from hypothesis.strategies import DrawFn
 
+from read_tools.catalog import Catalog, CatalogTool, load_catalog
 from read_tools.projections import (
     ALLOWLIST,
     CANONICAL_KEYWORDS,
     CANONICAL_PARAMETER_KEYWORDS,
     CANONICAL_RETURN_KEYWORDS,
     DROPS,
+    PROVIDERS,
     ProjectionError,
     _tables,
+    openai_chat,
+    openai_chat_tools,
 )
 from read_tools.projections._errors import ProjectionError as PrivateProjectionError
 from read_tools.projections._schema import (
@@ -47,6 +55,7 @@ from read_tools.projections._schema import (
     iter_private_keys,
     public_schema,
 )
+from read_tools.validate import VALIDATOR_NAMES
 
 #: The six providers of plan v1 D5, in the order ``PROVIDERS`` will publish.
 EXPECTED_PROVIDERS: Final[tuple[str, ...]] = (
@@ -686,3 +695,116 @@ def test_public_schema_copies_a_non_schema_property_value_verbatim() -> None:
 
     assert projected["properties"] == {"odd": ["not", "a", "schema"]}
     assert projected["properties"]["odd"] is not schema["properties"]["odd"]
+
+
+# ---------------------------------------------------------------------------
+# openai_chat adapter (plan §5.1, §9.2)
+# ---------------------------------------------------------------------------
+
+REPO_ROOT: Final[Path] = Path(__file__).resolve().parents[1]
+CATALOG_PATH: Final[Path] = REPO_ROOT / "tools" / "tools.json"
+
+
+@pytest.fixture(scope="module")
+def shipped_catalog() -> Catalog:
+    """Return the shipped catalog, loaded once for the adapter tests."""
+    return load_catalog(CATALOG_PATH)
+
+
+def _payload_values(value: Any) -> list[Any]:
+    """Return every scalar leaf of a parsed JSON payload, at any depth (D14)."""
+    found: list[Any] = []
+    stack: list[Any] = [value]
+    while stack:
+        node = stack.pop()
+        if isinstance(node, Mapping):
+            stack.extend(node.values())
+        elif isinstance(node, list):
+            stack.extend(node)
+        else:
+            found.append(node)
+    return found
+
+
+def test_providers_lists_only_the_adapters_that_exist() -> None:
+    """``PROVIDERS`` grows with the adapters and never runs ahead of them (D5)."""
+    assert PROVIDERS == ("openai_chat",)
+    assert set(PROVIDERS) <= set(EXPECTED_PROVIDERS)
+
+
+def test_openai_chat_projection_is_the_chat_envelope(shipped_catalog: Catalog) -> None:
+    """Exactly ``{type, function}`` with exactly three ``function`` keys (§5.1)."""
+    tool = shipped_catalog.tool("read_file")
+    assert tool is not None
+
+    entry = openai_chat.to_tool(tool)
+
+    assert set(entry) == {"type", "function"}
+    assert entry["type"] == "function"
+    function = entry["function"]
+    assert set(function) == {"name", "description", "parameters"}
+    assert function["name"] == tool.name
+    assert function["description"] == tool.description
+    assert function["parameters"] == public_schema(
+        tool.parameters, ALLOWLIST["openai_chat"], DROPS["openai_chat"]
+    )
+
+
+def test_openai_chat_tools_projects_one_payload_per_tool(shipped_catalog: Catalog) -> None:
+    """One element per tool, in catalog order, identical to the alias (§4)."""
+    payload = openai_chat_tools(shipped_catalog)
+
+    assert len(payload) == len(shipped_catalog.tools)
+    assert [entry["function"]["name"] for entry in payload] == list(shipped_catalog.tool_names)
+    assert payload == openai_chat.tools(shipped_catalog)
+    assert payload == openai_chat_tools(shipped_catalog)
+
+
+def test_openai_chat_projection_carries_no_private_key(shipped_catalog: Catalog) -> None:
+    """No ``x-*`` survives at any depth, for every shipped tool (P1, §1.2)."""
+    for entry in openai_chat_tools(shipped_catalog):
+        parsed = json.loads(json.dumps(entry))
+        assert iter_private_keys(parsed) == frozenset()
+        assert "x-validator" not in json.dumps(parsed)
+
+
+def test_openai_chat_projection_never_carries_a_validator_name(
+    shipped_catalog: Catalog,
+) -> None:
+    """No payload value equals a validator name, structurally not by substring (D14)."""
+    validator_names = set(VALIDATOR_NAMES)
+    for entry in openai_chat_tools(shipped_catalog):
+        assert not (set(_payload_values(entry)) & validator_names)
+
+
+def test_openai_chat_projection_cannot_reach_the_catalog(shipped_catalog: Catalog) -> None:
+    """Mutating the payload leaves both the tool and a fresh projection intact (P3)."""
+    tool = shipped_catalog.tool("read_file")
+    assert tool is not None
+    expected = tool.parameters["properties"]["path"]["maxLength"]
+
+    payload = openai_chat.to_tool(tool)
+    payload["function"]["parameters"]["properties"]["path"]["maxLength"] = 1
+
+    assert tool.parameters["properties"]["path"]["maxLength"] == expected
+    assert tool.parameters["properties"]["path"]["x-validator"] == "sandboxed-path"
+    fresh = openai_chat.to_tool(tool)
+    assert fresh["function"]["parameters"]["properties"]["path"]["maxLength"] == expected
+
+
+def test_openai_chat_projection_re_raises_with_provider_and_tool_name() -> None:
+    """A context-free refusal gains both identifiers and echoes no value (§3.2)."""
+    tool = CatalogTool(
+        name="invented",
+        category="test",
+        description="Synthetic tool.",
+        parameters={"type": "object", "format": "uuid"},
+    )
+
+    with pytest.raises(ProjectionError) as refused:
+        openai_chat.to_tool(tool)
+
+    assert refused.value.provider == "openai_chat"
+    assert refused.value.tool_name == "invented"
+    assert refused.value.reason == "keyword-not-canonical: format"
+    assert "uuid" not in str(refused.value)

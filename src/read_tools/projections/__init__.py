@@ -10,14 +10,17 @@ tools/tools.json   →  CatalogTool.parameters  →  projections.<provider>  →
    (canonical)          (executor-visible)         (filter, transform)     (model-visible)
 ```
 
-This package re-exports only what the shared private modules own: the refusal
-type (``_errors``) and the normative keyword tables (``_tables``). The provider
-adapters and the ``PROVIDERS`` registry arrive with their own steps, so there is
-nothing else to import yet.
+This package re-exports the refusal type (``_errors``) and the normative keyword
+tables (``_tables``), and publishes ``PROVIDERS`` with an aliased helper per
+provider module that exists. The adapters arrive with their own steps, so
+``PROVIDERS`` grows as each one lands: a provider is listed here only once its
+module can produce a payload.
 
 :class:`ProjectionError` is a host wiring error, not a tool result: it never
 becomes an envelope code and never reaches a caller mid-dispatch (D11).
 """
+
+from typing import Final
 
 from read_tools.projections._errors import ProjectionError
 from read_tools.projections._tables import (
@@ -27,6 +30,12 @@ from read_tools.projections._tables import (
     CANONICAL_RETURN_KEYWORDS,
     DROPS,
 )
+from read_tools.projections.openai_chat import tools as openai_chat_tools
+
+#: Providers this package can project today, in plan v1 D5 order. The alias
+#: above is per-provider because six modules each define a ``tools()`` (D5);
+#: a flat re-export would keep only the last one.
+PROVIDERS: Final[tuple[str, ...]] = ("openai_chat",)
 
 __all__ = [
     "ALLOWLIST",
@@ -34,5 +43,7 @@ __all__ = [
     "CANONICAL_PARAMETER_KEYWORDS",
     "CANONICAL_RETURN_KEYWORDS",
     "DROPS",
+    "PROVIDERS",
     "ProjectionError",
+    "openai_chat_tools",
 ]

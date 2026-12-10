@@ -258,18 +258,17 @@ class CatalogTool:
         )
 
     def to_openai_tool(self) -> dict[str, Any]:
-        """Return the OpenAI-style function projection for this tool.
+        """Compatibility alias for ``projections.openai_chat.to_tool`` (D4).
 
-        The projection is a deep copy: a caller mutating the returned payload
-        cannot change the catalog or a later projection (plan section 9,
-        Step 5's procedure -- ``to_openai_tools()``).
+        The adapter filters every ``x-*`` keyword out of the canonical schema,
+        so the model payload no longer carries ``x-validator`` (model
+        projections plan section 1.2). The import stays local: ``projections``
+        imports the catalog types only under ``TYPE_CHECKING``, and a caller
+        that never projects should not pay for the adapter (plan section 7).
         """
-        function: dict[str, Any] = {
-            "name": self.name,
-            "description": self.description,
-            "parameters": copy.deepcopy(dict(self.parameters)),
-        }
-        return {"type": "function", "function": function}
+        from read_tools.projections.openai_chat import to_tool
+
+        return to_tool(self)
 
 
 @dataclass(frozen=True, slots=True)
@@ -324,7 +323,11 @@ class Catalog:
         return None
 
     def to_openai_tools(self) -> list[dict[str, Any]]:
-        """Return the ``[{"type": "function", ...}]`` model payload (plan Step 5)."""
+        """Return the ``[{"type": "function", ...}]`` model payload (D4).
+
+        One element per tool, in catalog order, each built by the chat
+        completions adapter, so the private keywords are already gone.
+        """
         return [tool.to_openai_tool() for tool in self.tools]
 
     @classmethod

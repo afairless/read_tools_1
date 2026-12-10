@@ -153,8 +153,27 @@ def test_tool_lookup_is_exact_and_total() -> None:
     assert catalog.tool("absent") is None
 
 
+def _without_private_keys(value: Any) -> Any:
+    """Return ``value`` with every ``x-*`` key removed, at every depth (§3.1)."""
+    if isinstance(value, dict):
+        return {
+            key: _without_private_keys(child)
+            for key, child in value.items()
+            if not key.startswith("x-")
+        }
+    if isinstance(value, list):
+        return [_without_private_keys(child) for child in value]
+    return value
+
+
 def test_openai_projection_shape() -> None:
-    """The projection is the OpenAI function payload, not the catalog object."""
+    """The projection is the OpenAI function payload, not the catalog object.
+
+    It is also the disclosure fix: the payload equals the fixture parameters
+    minus every ``x-*`` key, and nothing else differs (model projections plan
+    §1.2). The fixture carries three ``x-validator`` annotations, so the
+    subtraction is exercised rather than vacuous.
+    """
     catalog = loaded()
     projection = catalog.to_openai_tools()
 
@@ -164,9 +183,12 @@ def test_openai_projection_shape() -> None:
     assert set(entry["function"]) == {"name", "description", "parameters"}
     assert entry["function"]["name"] == "read_file"
     assert entry["function"]["description"] == catalog.tools[0].description
-    assert (
-        entry["function"]["parameters"] == fixture("valid_minimal.json")["tools"][0]["parameters"]
-    )
+
+    source = fixture("valid_minimal.json")["tools"][0]["parameters"]
+    parameters = entry["function"]["parameters"]
+    assert "x-validator" in json.dumps(source)
+    assert parameters == _without_private_keys(source)
+    assert "x-validator" not in json.dumps(parameters)
     json.dumps(projection)  # JSON-serialisable by construction
 
 
