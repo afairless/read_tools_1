@@ -172,6 +172,7 @@ adapter.
 ```python
 PRIVATE_PREFIX: Final = "x-"
 
+
 def public_schema(
     schema: Mapping[str, Any],
     allowlist: frozenset[str],
@@ -201,6 +202,7 @@ Also exported for tests and for the drift guard:
 def iter_keywords(schema: Mapping[str, Any]) -> frozenset[str]:
     """Every keyword appearing at any depth in every subschema."""
 
+
 def iter_private_keys(schema: Mapping[str, Any]) -> frozenset[str]:
     """Every ``x-*`` key at any depth (empty after projection)."""
 ```
@@ -220,6 +222,7 @@ def tools(catalog: Catalog) -> list[dict[str, Any]]: ...
 ```python
 # src/read_tools/projections/__init__.py
 PROVIDERS: Final = ("openai_chat", "openai_responses", "anthropic", "gemini", "bedrock", "mcp")
+
 
 def project_tools(catalog: Catalog, provider: str) -> Any: ...
 def project_tool(tool: CatalogTool, provider: str) -> Any: ...
@@ -385,11 +388,26 @@ shipped document (the counts below were measured, not guessed):
 1 `maxItems`, 1 `items`):
 
 ```python
-CANONICAL_PARAMETER_KEYWORDS: Final = frozenset({
-    "type", "description", "properties", "items", "additionalProperties",
-    "required", "enum", "default", "minimum", "maximum", "minLength",
-    "maxLength", "minItems", "maxItems", "pattern", "const",
-}) | frozenset({"x-validator"})
+CANONICAL_PARAMETER_KEYWORDS: Final = frozenset(
+    {
+        "type",
+        "description",
+        "properties",
+        "items",
+        "additionalProperties",
+        "required",
+        "enum",
+        "default",
+        "minimum",
+        "maximum",
+        "minLength",
+        "maxLength",
+        "minItems",
+        "maxItems",
+        "pattern",
+        "const",
+    }
+) | frozenset({"x-validator"})
 ```
 
 **Returns** (223 `type`, 70 `description`, 42 `minimum`, 31 `properties`,
@@ -398,7 +416,9 @@ CANONICAL_PARAMETER_KEYWORDS: Final = frozenset({
 
 ```python
 CANONICAL_RETURN_KEYWORDS: Final = CANONICAL_PARAMETER_KEYWORDS - {
-    "x-validator", "const", "default",
+    "x-validator",
+    "const",
+    "default",
 }
 
 #: What the drift guard and public_schema both call "canonical".
@@ -452,8 +472,8 @@ For every provider, this must hold:
 
 ```python
 used = iter_keywords(catalog.tool(t).parameters) | iter_keywords(catalog.tool(t).returns)
-assert used <= ALLOWLIST[p] | DROPS[p]          # nothing silently omitted
-assert ALLOWLIST[p] & DROPS[p] == frozenset()   # a keyword is kept or dropped, not both
+assert used <= ALLOWLIST[p] | DROPS[p]  # nothing silently omitted
+assert ALLOWLIST[p] & DROPS[p] == frozenset()  # a keyword is kept or dropped, not both
 assert ALLOWLIST[p] | DROPS[p] == CANONICAL_KEYWORDS  # the tables are total
 ```
 
@@ -489,8 +509,10 @@ Compatibility surface in `catalog.py`:
 ```python
 def to_openai_tool(self) -> dict[str, Any]:
     """Compatibility alias for projections.openai_chat.to_tool (plan §6.1 v1)."""
-    from read_tools.projections.openai_chat import to_tool   # local import: no cycle
+    from read_tools.projections.openai_chat import to_tool  # local import: no cycle
+
     return to_tool(self)
+
 
 def to_openai_tools(self) -> list[dict[str, Any]]:
     return [self.to_openai_tool() for tool in self.tools]
