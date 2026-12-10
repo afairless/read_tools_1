@@ -14,12 +14,16 @@ cannot pass by omission:
   recorded as dropped, never silently forgotten.
 * the tables are immutable and are defined exactly once (D13): the package
   re-exports the same objects, it does not copy them.
-* the ``openai_chat`` adapter emits the chat-completions envelope, strips every
-  private key from the shipped catalog and re-raises a context-free refusal
-  with ``provider`` and ``tool_name`` filled in (§5.1, §9.2).
+* every adapter emits its documented envelope, strips every private key from
+  the shipped catalog and re-raises a context-free refusal with ``provider``
+  and ``tool_name`` filled in (§5.1 to §5.6, §9.2);
+* the registry dispatches all six providers, refuses an unknown name by listing
+  ``PROVIDERS`` and never falls back (§4, §11);
+* the shared invariant matrix walks every ``PROVIDERS x catalog.tools`` payload
+  for P1 to P5, structurally rather than by substring (D14, §9.1).
 
-Catalog-against-table drift (§6.3) and the remaining provider payload shapes
-arrive with the steps that add those adapters.
+The drift guard and golden payloads arrive with the final verification step
+(§6.3, §9.4).
 """
 
 from __future__ import annotations
@@ -32,11 +36,11 @@ from pathlib import Path
 from typing import Any, Final, cast
 
 import pytest
-from hypothesis import given, settings
+from hypothesis import assume, given, settings
 from hypothesis import strategies as st
 from hypothesis.strategies import DrawFn
 
-from read_tools.catalog import Catalog, CatalogTool, load_catalog
+from read_tools.catalog import EXPECTED_TOOL_COUNT, Catalog, CatalogTool, load_catalog
 from read_tools.projections import (
     ALLOWLIST,
     CANONICAL_KEYWORDS,
@@ -58,6 +62,8 @@ from read_tools.projections import (
     openai_chat_tools,
     openai_responses,
     openai_responses_tools,
+    project_tool,
+    project_tools,
 )
 from read_tools.projections._errors import ProjectionError as PrivateProjectionError
 from read_tools.projections._schema import (
@@ -67,6 +73,7 @@ from read_tools.projections._schema import (
     public_schema,
 )
 from read_tools.validate import VALIDATOR_NAMES
+from tests.test_tools_json import EXPECTED_TOOL_NAMES
 
 #: The six providers of plan v1 D5, in the order ``PROVIDERS`` will publish.
 EXPECTED_PROVIDERS: Final[tuple[str, ...]] = (
@@ -738,7 +745,7 @@ def _payload_values(value: Any) -> list[Any]:
 
 
 def test_providers_lists_only_the_adapters_that_exist() -> None:
-    """``PROVIDERS`` grows with the adapters and never runs ahead of them (D5)."""
+    """``PROVIDERS`` is finalised to the six shipped adapters (D5)."""
     assert PROVIDERS == (
         "openai_chat",
         "openai_responses",
@@ -1932,3 +1939,287 @@ def test_mcp_projection_cannot_reach_the_catalog(shipped_catalog: Catalog) -> No
     assert fresh["inputSchema"]["properties"]["path"]["maxLength"] == expected_max_length
     assert fresh["outputSchema"]["properties"]["content"]["type"] == expected_type
     assert fresh["annotations"]["readOnlyHint"] is True
+
+
+# ---------------------------------------------------------------------------
+# Provider registry and shared invariant matrix (plan §4, §9.1)
+# ---------------------------------------------------------------------------
+
+#: Execution metadata that must never appear as a payload key (P2, D14). The
+#: check is structural: shipped descriptions contain ``binary``, ``cwd`` and
+#: ``env``, so a substring search would be red before any adapter exists.
+FORBIDDEN_PAYLOAD_KEYS: Final[frozenset[str]] = frozenset(
+    {
+        "handler",
+        "binary",
+        "argv",
+        "slots",
+        "cwd",
+        "cwd_slot",
+        "stdin",
+        "env",
+        "limits",
+        "exec",
+        "category",
+        "read_only",
+        "returns",
+    }
+)
+
+#: Provider module and its aliased whole-catalog helper. They are paired here
+#: so the dispatch tests cannot silently cover only five providers.
+_PROVIDER_ADAPTERS: Final[dict[str, tuple[Any, Any]]] = {
+    "openai_chat": (openai_chat, openai_chat_tools),
+    "openai_responses": (openai_responses, openai_responses_tools),
+    "anthropic": (anthropic, anthropic_tools),
+    "gemini": (gemini, gemini_tools),
+    "bedrock": (bedrock, bedrock_tools),
+    "mcp": (mcp, mcp_tools),
+}
+
+
+def _entries(provider: str, payload: Any) -> list[dict[str, Any]]:
+    """Return a provider's declaration list, flattening Gemini's fragment (§4)."""
+    if provider == "gemini":
+        fragment = cast(Mapping[str, Any], payload)
+        return cast(list[dict[str, Any]], fragment["functionDeclarations"])
+    return cast(list[dict[str, Any]], payload)
+
+
+def _entry_name(provider: str, entry: Mapping[str, Any]) -> str:
+    """Return the tool name from a provider-shaped declaration entry."""
+    if provider == "openai_chat":
+        function = cast(Mapping[str, Any], entry["function"])
+        return cast(str, function["name"])
+    if provider == "bedrock":
+        tool_spec = cast(Mapping[str, Any], entry["toolSpec"])
+        return cast(str, tool_spec["name"])
+    return cast(str, entry["name"])
+
+
+def _entry_description(provider: str, entry: Mapping[str, Any]) -> str:
+    """Return the tool description from a provider-shaped declaration entry."""
+    if provider == "openai_chat":
+        function = cast(Mapping[str, Any], entry["function"])
+        return cast(str, function["description"])
+    if provider == "bedrock":
+        tool_spec = cast(Mapping[str, Any], entry["toolSpec"])
+        return cast(str, tool_spec["description"])
+    return cast(str, entry["description"])
+
+
+def _entry_schemas(provider: str, entry: Mapping[str, Any]) -> list[Mapping[str, Any]]:
+    """Return every JSON Schema document a declaration exposes (§5.1 to §5.6)."""
+    if provider == "openai_chat":
+        function = cast(Mapping[str, Any], entry["function"])
+        return [cast(Mapping[str, Any], function["parameters"])]
+    if provider == "anthropic":
+        return [cast(Mapping[str, Any], entry["input_schema"])]
+    if provider == "bedrock":
+        tool_spec = cast(Mapping[str, Any], entry["toolSpec"])
+        input_schema = cast(Mapping[str, Any], tool_spec["inputSchema"])
+        return [cast(Mapping[str, Any], input_schema["json"])]
+    if provider == "mcp":
+        return [
+            cast(Mapping[str, Any], entry["inputSchema"]),
+            cast(Mapping[str, Any], entry["outputSchema"]),
+        ]
+    return [cast(Mapping[str, Any], entry["parameters"])]
+
+
+def _payload_keys(value: Any) -> set[str]:
+    """Return every mapping key in a parsed JSON payload, at any depth (D14)."""
+    found: set[str] = set()
+    stack: list[Any] = [value]
+    while stack:
+        node = stack.pop()
+        if isinstance(node, Mapping):
+            for key, item in node.items():
+                if isinstance(key, str):
+                    found.add(key)
+                stack.append(item)
+        elif isinstance(node, list):
+            stack.extend(node)
+    return found
+
+
+def _overwrite_leaves(value: Any) -> Any:
+    """Replace every scalar in a parsed payload, in place, with a sentinel.
+
+    Used by P3 to prove the returned tree shares no object with the catalog:
+    if any nested value were borrowed, the next projection would see the
+    sentinel instead of the canonical value.
+    """
+    if isinstance(value, MutableMapping):
+        for key in list(value):
+            value[key] = _overwrite_leaves(value[key])
+        return value
+    if isinstance(value, list):
+        for index, item in enumerate(value):
+            value[index] = _overwrite_leaves(item)
+        return value
+    return "mutated"
+
+
+def _assert_unknown_provider(error: ProjectionError, requested: str) -> None:
+    """Assert the refusal names the request and every selectable provider (§4)."""
+    assert error.provider == requested
+    assert error.tool_name is None
+    assert error.reason.startswith("unknown-provider")
+    for provider in PROVIDERS:
+        assert provider in str(error)
+
+
+@pytest.fixture(scope="module")
+def independent_catalog() -> Catalog:
+    """Return a second, independently loaded catalog for P4's cross-load check."""
+    return load_catalog(CATALOG_PATH)
+
+
+def test_registry_covers_every_published_provider() -> None:
+    """No provider is published without dispatch, and no dispatch is orphaned."""
+    assert set(_PROVIDER_ADAPTERS) == set(PROVIDERS)
+    assert len(PROVIDERS) == 6
+
+
+@pytest.mark.parametrize("provider", PROVIDERS)
+def test_project_tools_dispatches_to_the_named_adapter(
+    shipped_catalog: Catalog, provider: str
+) -> None:
+    """The generic entry point calls exactly the provider module's ``tools``."""
+    module, alias = _PROVIDER_ADAPTERS[provider]
+
+    payload = project_tools(shipped_catalog, provider)
+
+    assert alias is module.tools
+    assert payload == module.tools(shipped_catalog)
+    assert payload == alias(shipped_catalog)
+
+
+@pytest.mark.parametrize("provider", PROVIDERS)
+def test_project_tool_dispatches_to_the_named_adapter(
+    shipped_catalog: Catalog, provider: str
+) -> None:
+    """The generic single-tool entry point calls the provider module's ``to_tool``."""
+    module, _ = _PROVIDER_ADAPTERS[provider]
+    tool = shipped_catalog.tool("read_file")
+    assert tool is not None
+
+    assert project_tool(tool, provider) == module.to_tool(tool)
+
+
+def test_project_tools_refuses_an_unknown_provider(shipped_catalog: Catalog) -> None:
+    """An unknown name lists ``PROVIDERS``; there is no guess or fallback (§11)."""
+    with pytest.raises(ProjectionError) as refused:
+        project_tools(shipped_catalog, "nonexistent")
+
+    _assert_unknown_provider(refused.value, "nonexistent")
+
+
+def test_project_tool_refuses_an_unknown_provider(shipped_catalog: Catalog) -> None:
+    """The single-tool dispatcher refuses the same way as the whole-catalog one."""
+    tool = shipped_catalog.tool("read_file")
+    assert tool is not None
+
+    with pytest.raises(ProjectionError) as refused:
+        project_tool(tool, "nonexistent")
+
+    _assert_unknown_provider(refused.value, "nonexistent")
+
+
+@given(provider=st.text())
+def test_property_unpublished_providers_always_refuse(
+    shipped_catalog: Catalog, provider: str
+) -> None:
+    """Every name outside ``PROVIDERS`` is refused, never guessed or dispatched."""
+    assume(provider not in PROVIDERS)
+
+    with pytest.raises(ProjectionError) as refused:
+        project_tools(shipped_catalog, provider)
+
+    _assert_unknown_provider(refused.value, provider)
+
+
+@pytest.mark.parametrize("provider", PROVIDERS)
+def test_shared_matrix_p1_payloads_contain_no_private_key(
+    shipped_catalog: Catalog, provider: str
+) -> None:
+    """P1: no ``x-*`` key survives at any depth, for every provider and tool."""
+    for entry in _entries(provider, project_tools(shipped_catalog, provider)):
+        parsed = json.loads(json.dumps(entry))
+        assert iter_private_keys(parsed) == frozenset()
+
+
+@pytest.mark.parametrize("provider", PROVIDERS)
+def test_shared_matrix_p2_payloads_contain_no_execution_metadata(
+    shipped_catalog: Catalog, provider: str
+) -> None:
+    """P2: forbidden keys and validator names are checked structurally (D14)."""
+    validator_names = set(VALIDATOR_NAMES)
+    for entry in _entries(provider, project_tools(shipped_catalog, provider)):
+        assert not (_payload_keys(entry) & FORBIDDEN_PAYLOAD_KEYS)
+        assert not (set(_payload_values(entry)) & validator_names)
+
+
+@pytest.mark.parametrize("provider", PROVIDERS)
+def test_shared_matrix_p3_payloads_share_no_state_with_the_catalog(
+    shipped_catalog: Catalog, provider: str
+) -> None:
+    """P3: overwriting every payload leaf cannot change the next projection."""
+    entries = _entries(provider, project_tools(shipped_catalog, provider))
+
+    for tool, entry in zip(shipped_catalog.tools, entries, strict=True):
+        expected = copy.deepcopy(entry)
+        _overwrite_leaves(entry)
+        assert project_tool(tool, provider) == expected
+
+
+@pytest.mark.parametrize("provider", PROVIDERS)
+def test_shared_matrix_p4_projection_is_deterministic(
+    shipped_catalog: Catalog, independent_catalog: Catalog, provider: str
+) -> None:
+    """P4: two calls and two independent loads project the same payload."""
+    first = project_tools(shipped_catalog, provider)
+
+    assert first == project_tools(shipped_catalog, provider)
+    assert first == project_tools(independent_catalog, provider)
+
+
+@pytest.mark.parametrize("provider", PROVIDERS)
+def test_shared_matrix_p5_payload_fields_come_from_the_catalog(
+    shipped_catalog: Catalog, provider: str
+) -> None:
+    """P5: adapters invent no name, description or keyword beyond a transform."""
+    allowed_keywords = set(ALLOWLIST[provider])
+    if provider == "gemini":
+        allowed_keywords.add("nullable")
+
+    entries = _entries(provider, project_tools(shipped_catalog, provider))
+    for tool, entry in zip(shipped_catalog.tools, entries, strict=True):
+        assert _entry_name(provider, entry) == tool.name
+        assert _entry_description(provider, entry) == tool.description
+        for schema in _entry_schemas(provider, entry):
+            assert iter_keywords(schema) <= allowed_keywords
+
+
+@pytest.mark.parametrize("provider", PROVIDERS)
+def test_shared_matrix_payloads_are_json_serialisable(
+    shipped_catalog: Catalog, provider: str
+) -> None:
+    """Every payload round-trips through JSON with ``sort_keys=True`` (§4)."""
+    payload = project_tools(shipped_catalog, provider)
+
+    encoded = json.dumps(payload, sort_keys=True)
+
+    assert json.loads(encoded) == payload
+
+
+@pytest.mark.parametrize("provider", PROVIDERS)
+def test_shared_matrix_one_payload_per_tool_in_catalog_order(
+    shipped_catalog: Catalog, provider: str
+) -> None:
+    """One declaration per tool, whose names match the catalog exactly (§4)."""
+    entries = _entries(provider, project_tools(shipped_catalog, provider))
+
+    assert len(entries) == EXPECTED_TOOL_COUNT
+    assert [_entry_name(provider, entry) for entry in entries] == list(EXPECTED_TOOL_NAMES)
