@@ -21,10 +21,15 @@ asserted by the steps that add ``public_schema`` and the adapters.
 
 from __future__ import annotations
 
-from collections.abc import MutableMapping
-from typing import Final, cast
+import copy
+import json
+from collections.abc import Mapping, MutableMapping
+from typing import Any, Final, cast
 
 import pytest
+from hypothesis import given, settings
+from hypothesis import strategies as st
+from hypothesis.strategies import DrawFn
 
 from read_tools.projections import (
     ALLOWLIST,
@@ -36,6 +41,12 @@ from read_tools.projections import (
     _tables,
 )
 from read_tools.projections._errors import ProjectionError as PrivateProjectionError
+from read_tools.projections._schema import (
+    PRIVATE_PREFIX,
+    iter_keywords,
+    iter_private_keys,
+    public_schema,
+)
 
 #: The six providers of plan v1 D5, in the order ``PROVIDERS`` will publish.
 EXPECTED_PROVIDERS: Final[tuple[str, ...]] = (
@@ -248,3 +259,430 @@ def test_the_package_reexports_the_private_tables_untouched() -> None:
     assert CANONICAL_PARAMETER_KEYWORDS is _tables.CANONICAL_PARAMETER_KEYWORDS
     assert CANONICAL_RETURN_KEYWORDS is _tables.CANONICAL_RETURN_KEYWORDS
     assert ProjectionError is PrivateProjectionError
+
+
+# ---------------------------------------------------------------------------
+# The public schema filter (§3)
+# ---------------------------------------------------------------------------
+
+#: ``read_file``'s shipped parameters, the plan's §1.2 evidence case: a required
+#: string, optional bounded integers with defaults and three ``x-validator``
+#: annotations. Kept inline so these tests pin the *filter*, independent of the
+#: catalog loader and of any adapter (steps 3+).
+READ_FILE_PARAMETERS: Final[dict[str, Any]] = {
+    "type": "object",
+    "additionalProperties": False,
+    "required": ["path"],
+    "properties": {
+        "path": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 4096,
+            "x-validator": "sandboxed-path",
+            "description": "Absolute or ~-relative path to a regular text file.",
+        },
+        "offset": {
+            "type": "integer",
+            "minimum": 1,
+            "default": 1,
+            "x-validator": "bounded-int",
+            "description": "1-based first line to return.",
+        },
+        "limit": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 2000,
+            "default": 200,
+            "x-validator": "bounded-int",
+            "description": "Maximum number of lines.",
+        },
+    },
+}
+
+
+def _read_file_parameters() -> dict[str, Any]:
+    """Return a fresh mutable copy of the ``read_file`` parameter fixture."""
+    return copy.deepcopy(READ_FILE_PARAMETERS)
+
+
+def test_private_prefix_is_the_generic_openapi_extension_prefix() -> None:
+    """The filter matches the prefix, never the known ``x-validator`` name."""
+    assert PRIVATE_PREFIX == "x-"
+
+
+def test_public_schema_keeps_insertion_order_and_drops_only_private_keys() -> None:
+    """The output is the input minus ``x-*``: same keys, same order (§1.2)."""
+    projected = public_schema(
+        _read_file_parameters(), ALLOWLIST["openai_chat"], DROPS["openai_chat"]
+    )
+
+    assert list(projected) == ["type", "additionalProperties", "required", "properties"]
+    assert list(projected["properties"]) == ["path", "offset", "limit"]
+    assert list(projected["properties"]["path"]) == [
+        "type",
+        "minLength",
+        "maxLength",
+        "description",
+    ]
+    assert iter_private_keys(projected) == frozenset()
+    assert projected["properties"]["limit"]["default"] == 200
+
+
+def test_public_schema_copies_property_names_and_required_verbatim() -> None:
+    """A parameter name shaped like ``x-`` is data, so it survives (§3.1)."""
+    schema = {
+        "type": "object",
+        "properties": {"x-shadow": {"type": "string", "x-validator": "enum-token"}},
+        "required": ["x-shadow"],
+    }
+
+    projected = public_schema(schema, ALLOWLIST["mcp"], DROPS["mcp"])
+
+    assert projected["properties"] == {"x-shadow": {"type": "string"}}
+    assert projected["required"] == ["x-shadow"]
+    assert iter_keywords(projected) == frozenset({"type", "properties", "required"})
+
+
+def test_public_schema_strips_private_keys_at_every_depth() -> None:
+    """``properties``, dict/list ``items`` and schema ``additionalProperties``."""
+    schema = {
+        "type": "object",
+        "properties": {
+            "nested": {
+                "type": "object",
+                "properties": {"leaf": {"type": "string", "x-any-future": "value"}},
+                "x-validator": "query-string",
+            },
+            "list": {
+                "type": "array",
+                "items": [
+                    {"type": "string", "x-validator": "query-string"},
+                    {"type": "integer"},
+                ],
+            },
+            "mapping": {"type": "array", "items": {"type": "number", "x-note": 1}},
+        },
+        "additionalProperties": {"type": "boolean", "x-validator": "bounded-int"},
+    }
+
+    projected = public_schema(schema, ALLOWLIST["anthropic"], DROPS["anthropic"])
+
+    assert iter_private_keys(projected) == frozenset()
+    assert projected["properties"]["nested"]["properties"]["leaf"] == {"type": "string"}
+    assert projected["properties"]["list"]["items"] == [
+        {"type": "string"},
+        {"type": "integer"},
+    ]
+    assert projected["properties"]["mapping"]["items"] == {"type": "number"}
+    assert projected["additionalProperties"] == {"type": "boolean"}
+
+
+def test_public_schema_keeps_a_boolean_additional_properties_verbatim() -> None:
+    """``additionalProperties`` is a schema when a mapping and a value otherwise."""
+    schema = {"type": "object", "additionalProperties": False, "properties": {}}
+
+    projected = public_schema(schema, ALLOWLIST["anthropic"], DROPS["anthropic"])
+
+    assert projected["additionalProperties"] is False
+
+
+def test_public_schema_removes_a_recorded_drop_at_every_depth() -> None:
+    """Gemini's one semantic loss is applied recursively, not just at the top."""
+    schema = {
+        "type": "object",
+        "additionalProperties": False,
+        "properties": {
+            "inner": {
+                "type": "object",
+                "additionalProperties": {"type": "string"},
+                "properties": {"leaf": {"type": "string"}},
+            }
+        },
+    }
+
+    projected = public_schema(schema, ALLOWLIST["gemini"], DROPS["gemini"])
+
+    assert projected == {
+        "type": "object",
+        "properties": {"inner": {"type": "object", "properties": {"leaf": {"type": "string"}}}},
+    }
+    assert "additionalProperties" not in iter_keywords(projected)
+
+
+def test_public_schema_refuses_a_canonical_keyword_the_provider_does_not_record() -> None:
+    """The runtime twin of the drift guard: no silent omission (D2, §6.3)."""
+    schema = {"type": "object", "description": "not allowed by this target"}
+
+    with pytest.raises(ProjectionError) as refused:
+        public_schema(schema, frozenset({"type"}), frozenset())
+
+    assert refused.value.reason == "keyword-undocumented-drop: description"
+    assert refused.value.provider is None
+    assert refused.value.tool_name is None
+    assert "not allowed by this target" not in str(refused.value)
+
+
+def test_public_schema_refuses_a_non_canonical_keyword_without_echoing_values() -> None:
+    """An unknown key is never forwarded; ``str()`` names the key, not a value."""
+    schema = {"type": "object", "format": "uuid", "description": "secret description"}
+
+    with pytest.raises(ProjectionError) as refused:
+        public_schema(schema, ALLOWLIST["openai_chat"], DROPS["openai_chat"])
+
+    assert refused.value.reason == "keyword-not-canonical: format"
+    assert "format" in str(refused.value)
+    assert "secret description" not in str(refused.value)
+
+
+def test_public_schema_strips_a_private_key_even_when_no_drop_records_it() -> None:
+    """Generic ``x-*`` removal precedes the drop-table check (D1)."""
+    schema = {"type": "object", "x-future-extension": {"anything": True}}
+
+    projected = public_schema(schema, ALLOWLIST["openai_chat"], DROPS["openai_chat"])
+
+    assert projected == {"type": "object"}
+
+
+def test_public_schema_returns_an_independent_deep_copy() -> None:
+    """Mutating the payload at any depth cannot reach the input (P3)."""
+    source = _read_file_parameters()
+    snapshot = copy.deepcopy(source)
+
+    projected = public_schema(source, ALLOWLIST["openai_chat"], DROPS["openai_chat"])
+    projected["properties"]["path"]["maxLength"] = 1
+    projected["required"].append("extra")
+
+    assert source == snapshot
+    assert source["properties"]["path"]["maxLength"] == 4096
+    assert source["required"] == ["path"]
+    assert projected["properties"] is not source["properties"]
+    assert projected["properties"]["path"] is not source["properties"]["path"]
+
+
+def test_public_schema_deep_copies_value_keywords() -> None:
+    """``default`` is data: copied by value, never shared with the catalog."""
+    default: dict[str, list[str]] = {"nested": ["value"]}
+    schema = {"type": "object", "properties": {"mode": {"type": "string", "default": default}}}
+
+    projected = public_schema(schema, ALLOWLIST["bedrock"], DROPS["bedrock"])
+    projected["properties"]["mode"]["default"]["nested"].append("changed")
+
+    assert default == {"nested": ["value"]}
+
+
+def test_public_schema_of_an_empty_schema_is_empty() -> None:
+    """An empty schema has nothing to filter and nothing to refuse."""
+    assert public_schema({}, ALLOWLIST["openai_chat"], DROPS["openai_chat"]) == {}
+
+
+# ---------------------------------------------------------------------------
+# Walkers (§3.2, §6.3)
+# ---------------------------------------------------------------------------
+
+
+def test_iter_keywords_reports_keyword_positions_but_not_property_names() -> None:
+    """A parameter name is not vocabulary; the drift guard must not see one."""
+    schema = {
+        "type": "object",
+        "properties": {
+            "alpha": {"type": "string", "minLength": 1, "x-validator": "query-string"},
+            "beta": {"type": "array", "items": {"type": "integer", "minimum": 0}},
+        },
+        "required": ["alpha"],
+        "additionalProperties": False,
+    }
+
+    assert iter_keywords(schema) == frozenset(
+        {
+            "type",
+            "properties",
+            "required",
+            "additionalProperties",
+            "minLength",
+            "x-validator",
+            "items",
+            "minimum",
+        }
+    )
+    assert "alpha" not in iter_keywords(schema)
+    assert "beta" not in iter_keywords(schema)
+
+
+def test_iter_keywords_is_empty_after_projection() -> None:
+    """The projected vocabulary is exactly what a provider allowlist permits."""
+    projected = public_schema(
+        _read_file_parameters(), ALLOWLIST["openai_chat"], DROPS["openai_chat"]
+    )
+
+    assert iter_keywords(projected) <= ALLOWLIST["openai_chat"]
+    assert "x-validator" not in iter_keywords(projected)
+
+
+def test_iter_private_keys_finds_private_keys_inside_nested_data() -> None:
+    """The payload walk is structural: lists and property names are visited."""
+    payload = {"a": [{"b": {"x-inner": 1}}, {"c": 2}], "x-top": 3, "plain": "x-value"}
+
+    assert iter_private_keys(payload) == frozenset({"x-inner", "x-top"})
+
+
+def test_iter_private_keys_is_empty_for_a_filtered_schema() -> None:
+    """P1: after projection no ``x-`` key survives anywhere in the tree."""
+    projected = public_schema(
+        _read_file_parameters(), ALLOWLIST["openai_chat"], DROPS["openai_chat"]
+    )
+
+    assert iter_private_keys(projected) == frozenset()
+
+
+# ---------------------------------------------------------------------------
+# Property-based filter checks (§9.3)
+# ---------------------------------------------------------------------------
+
+#: Scalar canonical keywords and their value shapes. ``default``/``const``/``enum``
+#: stay dict-free on purpose: a mapping inside a value is data, not a subschema,
+#: so the pure-filter comparison below is exact.
+_SCALAR_KEYWORDS: Final[dict[str, st.SearchStrategy[Any]]] = {
+    "type": st.sampled_from(["object", "string", "integer", "number", "boolean", "array", "null"]),
+    "description": st.text(max_size=20),
+    "enum": st.lists(
+        st.one_of(st.text(max_size=8), st.integers(-5, 5), st.booleans()),
+        min_size=1,
+        max_size=3,
+    ),
+    "default": st.one_of(st.none(), st.booleans(), st.integers(-5, 5), st.text(max_size=8)),
+    "const": st.one_of(st.none(), st.integers(-5, 5), st.text(max_size=8)),
+    "minimum": st.integers(-100, 100),
+    "maximum": st.integers(-100, 100),
+    "minLength": st.integers(0, 10),
+    "maxLength": st.integers(0, 10),
+    "minItems": st.integers(0, 10),
+    "maxItems": st.integers(0, 10),
+    "pattern": st.sampled_from(["^[a-z]+$", "[0-9]{1,3}"]),
+    "x-validator": st.sampled_from(["bounded-int", "sandboxed-path", "enum-token"]),
+}
+
+_PROPERTY_NAMES: Final[st.SearchStrategy[str]] = st.sampled_from(
+    ["alpha", "beta", "gamma", "delta"]
+)
+
+
+@st.composite
+def _scalar_schema(draw: DrawFn) -> dict[str, Any]:
+    """Draw a schema with an arbitrary subset of the scalar keywords."""
+    return {
+        keyword: draw(strategy)
+        for keyword, strategy in _SCALAR_KEYWORDS.items()
+        if draw(st.booleans())
+    }
+
+
+@st.composite
+def _nested_schema(draw: DrawFn, child: st.SearchStrategy[dict[str, Any]]) -> dict[str, Any]:
+    """Extend a scalar schema with arbitrary nested subschemas (bounded depth)."""
+    schema = draw(_scalar_schema())
+    if draw(st.booleans()):
+        schema["properties"] = draw(st.dictionaries(_PROPERTY_NAMES, child, max_size=3))
+    if draw(st.booleans()):
+        schema["required"] = draw(st.lists(_PROPERTY_NAMES, unique=True, max_size=3))
+    if draw(st.booleans()):
+        schema["additionalProperties"] = draw(st.one_of(st.booleans(), child))
+    if draw(st.booleans()):
+        schema["items"] = draw(st.one_of(child, st.lists(child, max_size=3)))
+    return schema
+
+
+CANONICAL_SCHEMAS: Final[st.SearchStrategy[dict[str, Any]]] = st.recursive(
+    _scalar_schema(), _nested_schema, max_leaves=12
+)
+
+
+def _strip_private_keys(value: Any) -> Any:
+    """Recursive reference implementation of the ``x-*`` keyword rule."""
+    if isinstance(value, Mapping):
+        return {
+            key: _strip_private_keys(child)
+            for key, child in value.items()
+            if not (isinstance(key, str) and key.startswith(PRIVATE_PREFIX))
+        }
+    if isinstance(value, list):
+        return [_strip_private_keys(child) for child in value]
+    return value
+
+
+@given(schema=CANONICAL_SCHEMAS)
+@settings(max_examples=100, deadline=None)
+def test_public_schema_is_a_pure_filter_for_a_full_allowlist(schema: dict[str, Any]) -> None:
+    """For a target that accepts JSON Schema, output is exactly input minus ``x-*``."""
+    projected = public_schema(schema, ALLOWLIST["openai_chat"], DROPS["openai_chat"])
+
+    assert projected == _strip_private_keys(schema)
+
+
+@given(schema=CANONICAL_SCHEMAS)
+@settings(max_examples=100, deadline=None)
+def test_public_schema_output_uses_only_allowlisted_keywords(schema: dict[str, Any]) -> None:
+    """Every provider's output stays inside its allowlist, at every depth (§6.3)."""
+    for provider in EXPECTED_PROVIDERS:
+        projected = public_schema(schema, ALLOWLIST[provider], DROPS[provider])
+        assert iter_keywords(projected) <= ALLOWLIST[provider]
+        assert iter_private_keys(projected) == frozenset()
+        if provider == "gemini":
+            assert "additionalProperties" not in iter_keywords(projected)
+
+
+@given(schema=CANONICAL_SCHEMAS)
+@settings(max_examples=100, deadline=None)
+def test_public_schema_output_round_trips_through_json(schema: dict[str, Any]) -> None:
+    """A projected schema is JSON-serialisable and unchanged by a round trip."""
+    projected = public_schema(schema, ALLOWLIST["mcp"], DROPS["mcp"])
+
+    assert json.loads(json.dumps(projected)) == projected
+
+
+@given(schema=CANONICAL_SCHEMAS)
+@settings(max_examples=100, deadline=None)
+def test_public_schema_never_mutates_its_input(schema: dict[str, Any]) -> None:
+    """Projection is a pure function of its input (P3, D10)."""
+    snapshot = copy.deepcopy(schema)
+
+    public_schema(schema, ALLOWLIST["bedrock"], DROPS["bedrock"])
+
+    assert schema == snapshot
+
+
+@given(keyword=st.sampled_from(sorted(CANONICAL_KEYWORDS - {"x-validator"})))
+@settings(max_examples=50, deadline=None)
+def test_public_schema_always_refuses_an_unrecorded_canonical_keyword(
+    keyword: str,
+) -> None:
+    """A keyword in neither table is refused, never silently omitted."""
+    polluted = {keyword: {"type": "string"}}
+
+    with pytest.raises(ProjectionError) as refused:
+        public_schema(polluted, frozenset(), frozenset())
+
+    assert refused.value.reason == f"keyword-undocumented-drop: {keyword}"
+
+
+@given(schema=CANONICAL_SCHEMAS)
+@settings(max_examples=50, deadline=None)
+def test_public_schema_always_refuses_a_non_canonical_keyword(schema: dict[str, Any]) -> None:
+    """Vocabulary drift is a refusal, and the message never echoes a value."""
+    polluted = dict(schema)
+    polluted["format"] = "uuid"
+
+    with pytest.raises(ProjectionError) as refused:
+        public_schema(polluted, ALLOWLIST["openai_chat"], DROPS["openai_chat"])
+
+    assert refused.value.reason == "keyword-not-canonical: format"
+    assert "uuid" not in str(refused.value)
+
+
+def test_public_schema_copies_a_non_schema_property_value_verbatim() -> None:
+    """A malformed member is still data: copied, never interpreted or dropped."""
+    schema = {"type": "object", "properties": {"odd": ["not", "a", "schema"]}}
+
+    projected = public_schema(schema, ALLOWLIST["openai_chat"], DROPS["openai_chat"])
+
+    assert projected["properties"] == {"odd": ["not", "a", "schema"]}
+    assert projected["properties"]["odd"] is not schema["properties"]["odd"]
