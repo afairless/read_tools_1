@@ -33,6 +33,7 @@ from read_tools.projections._tables import (
 from read_tools.projections.anthropic import tools as anthropic_tools
 from read_tools.projections.bedrock import tools as bedrock_tools
 from read_tools.projections.gemini import tools as gemini_tools
+from read_tools.projections.mcp import tools as mcp_tools
 from read_tools.projections.openai_chat import tools as openai_chat_tools
 from read_tools.projections.openai_responses import tools as openai_responses_tools
 
@@ -45,6 +46,7 @@ PROVIDERS: Final[tuple[str, ...]] = (
     "anthropic",
     "gemini",
     "bedrock",
+    "mcp",
 )
 
 __all__ = [
@@ -58,6 +60,7 @@ __all__ = [
     "anthropic_tools",
     "bedrock_tools",
     "gemini_tools",
+    "mcp_tools",
     "openai_chat_tools",
     "openai_responses_tools",
 ]

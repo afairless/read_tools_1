@@ -27,6 +27,7 @@ from __future__ import annotations
 import copy
 import json
 from collections.abc import Mapping, MutableMapping
+from dataclasses import replace
 from pathlib import Path
 from typing import Any, Final, cast
 
@@ -51,6 +52,8 @@ from read_tools.projections import (
     bedrock_tools,
     gemini,
     gemini_tools,
+    mcp,
+    mcp_tools,
     openai_chat,
     openai_chat_tools,
     openai_responses,
@@ -736,7 +739,14 @@ def _payload_values(value: Any) -> list[Any]:
 
 def test_providers_lists_only_the_adapters_that_exist() -> None:
     """``PROVIDERS`` grows with the adapters and never runs ahead of them (D5)."""
-    assert PROVIDERS == ("openai_chat", "openai_responses", "anthropic", "gemini", "bedrock")
+    assert PROVIDERS == (
+        "openai_chat",
+        "openai_responses",
+        "anthropic",
+        "gemini",
+        "bedrock",
+        "mcp",
+    )
     assert set(PROVIDERS) <= set(EXPECTED_PROVIDERS)
 
 
@@ -1712,3 +1722,213 @@ def test_bedrock_projection_cannot_reach_the_catalog(shipped_catalog: Catalog) -
     assert tool.parameters["properties"]["path"]["x-validator"] == "sandboxed-path"
     fresh = bedrock.to_tool(tool)
     assert fresh["toolSpec"]["inputSchema"]["json"]["properties"]["path"]["maxLength"] == expected
+
+
+# ---------------------------------------------------------------------------
+# mcp adapter (plan §5.6, §9.2)
+# ---------------------------------------------------------------------------
+
+#: The exact annotation set a read-only tool must claim (§5.6, D12).
+EXPECTED_MCP_ANNOTATIONS: Final[dict[str, Any]] = {
+    "readOnlyHint": True,
+    "destructiveHint": False,
+    "idempotentHint": True,
+    "openWorldHint": False,
+}
+
+#: ``returns`` shapes MCP must refuse: absent, a non-object type, and a union
+#: that includes ``object`` -- MCP structured results are objects (§5.6, A4).
+EXPECTED_INVALID_MCP_RETURNS: Final[tuple[Mapping[str, Any] | None, ...]] = (
+    None,
+    {"type": "array", "items": {"type": "string"}},
+    {"type": ["object", "null"]},
+)
+
+
+def test_mcp_projection_is_the_tool_declaration(shipped_catalog: Catalog) -> None:
+    """Exactly the six declaration fields of §5.6, both schemas sanitised."""
+    tool = shipped_catalog.tool("read_file")
+    assert tool is not None
+    assert tool.returns is not None
+
+    entry = mcp.to_tool(tool)
+
+    assert set(entry) == {
+        "name",
+        "title",
+        "description",
+        "inputSchema",
+        "outputSchema",
+        "annotations",
+    }
+    assert entry["name"] == tool.name
+    assert entry["title"] == tool.title
+    assert entry["description"] == tool.description
+    assert entry["inputSchema"] == public_schema(tool.parameters, ALLOWLIST["mcp"], DROPS["mcp"])
+    assert entry["outputSchema"] == public_schema(tool.returns, ALLOWLIST["mcp"], DROPS["mcp"])
+
+
+def test_mcp_output_schema_is_the_sanitised_returns_contract(
+    shipped_catalog: Catalog,
+) -> None:
+    """``outputSchema`` is ``returns`` minus ``x-*``, unions included (§5.6, §5.4)."""
+    tool = shipped_catalog.tool("read_file")
+    assert tool is not None
+    assert tool.returns is not None
+
+    output_schema = mcp.to_tool(tool)["outputSchema"]
+
+    assert output_schema["type"] == "object"
+    assert output_schema["required"] == list(tool.returns["required"])
+    # Returns carry unions (24 in the catalog); MCP passes them through
+    # unchanged because only Gemini has a transform pass (D7, §5.4).
+    assert output_schema["properties"]["total_lines"]["type"] == ["integer", "null"]
+    assert "x-validator" not in json.dumps(output_schema)
+
+
+def test_mcp_annotations_claim_read_only_and_local_execution(
+    shipped_catalog: Catalog,
+) -> None:
+    """The annotations are the fixed D12 claim, title included twice (§5.6, §13)."""
+    tool = shipped_catalog.tool("read_file")
+    assert tool is not None
+
+    annotations = mcp.to_tool(tool)["annotations"]
+
+    assert annotations == {"title": tool.title, **EXPECTED_MCP_ANNOTATIONS}
+
+
+def test_mcp_annotations_are_identical_for_every_shipped_tool(
+    shipped_catalog: Catalog,
+) -> None:
+    """Every shipped tool is read-only and local, so the claim never varies (§12)."""
+    for entry in mcp_tools(shipped_catalog):
+        assert {
+            key: value for key, value in entry["annotations"].items() if key != "title"
+        } == EXPECTED_MCP_ANNOTATIONS
+
+
+def test_mcp_projection_refuses_a_tool_that_is_not_read_only(
+    shipped_catalog: Catalog,
+) -> None:
+    """D12: a writable tool fails loudly instead of being mislabelled (§5.6)."""
+    tool = shipped_catalog.tool("read_file")
+    assert tool is not None
+    writable = replace(tool, read_only=False)
+
+    with pytest.raises(ProjectionError) as refused:
+        mcp.to_tool(writable)
+
+    assert refused.value.provider == "mcp"
+    assert refused.value.tool_name == "read_file"
+    assert refused.value.reason == "read-only-required"
+
+
+@pytest.mark.parametrize("returns", EXPECTED_INVALID_MCP_RETURNS)
+def test_mcp_projection_refuses_returns_it_cannot_carry(
+    shipped_catalog: Catalog, returns: Mapping[str, Any] | None
+) -> None:
+    """A non-object ``returns`` is refused, never projected as an ``outputSchema``."""
+    tool = shipped_catalog.tool("read_file")
+    assert tool is not None
+    unstructured = replace(tool, returns=returns)
+
+    with pytest.raises(ProjectionError) as refused:
+        mcp.to_tool(unstructured)
+
+    assert refused.value.provider == "mcp"
+    assert refused.value.tool_name == "read_file"
+    assert refused.value.reason == "returns-not-object"
+
+
+def test_mcp_projection_omits_a_title_the_tool_does_not_declare(
+    shipped_catalog: Catalog,
+) -> None:
+    """MCP makes ``title`` optional; a missing title is omitted, never ``null``."""
+    tool = shipped_catalog.tool("read_file")
+    assert tool is not None
+    untitled = replace(tool, title=None)
+
+    entry = mcp.to_tool(untitled)
+
+    assert set(entry) == {"name", "description", "inputSchema", "outputSchema", "annotations"}
+    assert entry["annotations"] == EXPECTED_MCP_ANNOTATIONS
+
+
+def test_mcp_projection_keeps_additional_properties_false(
+    shipped_catalog: Catalog,
+) -> None:
+    """MCP accepts JSON Schema, so the closed-object constraint survives (§6.2)."""
+    tool = shipped_catalog.tool("read_file")
+    assert tool is not None
+
+    entry = mcp.to_tool(tool)
+
+    assert entry["inputSchema"]["additionalProperties"] is False
+    assert entry["outputSchema"]["additionalProperties"] is False
+
+
+def test_mcp_tools_projects_one_payload_per_tool(shipped_catalog: Catalog) -> None:
+    """One declaration per tool, in catalog order, identical to the alias (§4)."""
+    payload = mcp_tools(shipped_catalog)
+
+    assert len(payload) == len(shipped_catalog.tools)
+    assert [entry["name"] for entry in payload] == list(shipped_catalog.tool_names)
+    assert payload == mcp.tools(shipped_catalog)
+    assert mcp_tools is mcp.tools
+
+
+def test_mcp_projection_carries_no_private_key(shipped_catalog: Catalog) -> None:
+    """No ``x-*`` survives at any depth, in either schema (P1, §1.2)."""
+    for entry in mcp_tools(shipped_catalog):
+        parsed = json.loads(json.dumps(entry))
+        assert iter_private_keys(parsed) == frozenset()
+        assert "x-validator" not in json.dumps(parsed)
+
+
+def test_mcp_projection_never_carries_a_validator_name(shipped_catalog: Catalog) -> None:
+    """No payload value equals a validator name, structurally not by substring (D14)."""
+    validator_names = set(VALIDATOR_NAMES)
+    for entry in mcp_tools(shipped_catalog):
+        assert not (set(_payload_values(entry)) & validator_names)
+
+
+def test_mcp_projection_re_raises_filter_refusal_with_context() -> None:
+    """A context-free filter refusal gains both identifiers and echoes no value (§3.2)."""
+    tool = CatalogTool(
+        name="synthetic",
+        category="test",
+        description="Synthetic tool.",
+        parameters={"type": "object", "format": "uuid"},
+        returns={"type": "object", "properties": {}, "additionalProperties": False},
+    )
+
+    with pytest.raises(ProjectionError) as refused:
+        mcp.to_tool(tool)
+
+    assert refused.value.provider == "mcp"
+    assert refused.value.tool_name == "synthetic"
+    assert refused.value.reason == "keyword-not-canonical: format"
+    assert "uuid" not in str(refused.value)
+
+
+def test_mcp_projection_cannot_reach_the_catalog(shipped_catalog: Catalog) -> None:
+    """Mutating either schema leaves the tool and a fresh projection intact (P3)."""
+    tool = shipped_catalog.tool("read_file")
+    assert tool is not None
+    expected_max_length = tool.parameters["properties"]["path"]["maxLength"]
+    assert tool.returns is not None
+    expected_type = tool.returns["properties"]["content"]["type"]
+
+    payload = mcp.to_tool(tool)
+    payload["inputSchema"]["properties"]["path"]["maxLength"] = 1
+    payload["outputSchema"]["properties"]["content"]["type"] = "integer"
+    payload["annotations"]["readOnlyHint"] = False
+
+    assert tool.parameters["properties"]["path"]["maxLength"] == expected_max_length
+    assert tool.parameters["properties"]["path"]["x-validator"] == "sandboxed-path"
+    assert tool.returns["properties"]["content"]["type"] == expected_type
+    fresh = mcp.to_tool(tool)
+    assert fresh["inputSchema"]["properties"]["path"]["maxLength"] == expected_max_length
+    assert fresh["outputSchema"]["properties"]["content"]["type"] == expected_type
+    assert fresh["annotations"]["readOnlyHint"] is True
