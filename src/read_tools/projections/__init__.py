@@ -31,11 +31,12 @@ from read_tools.projections._tables import (
     DROPS,
 )
 from read_tools.projections.openai_chat import tools as openai_chat_tools
+from read_tools.projections.openai_responses import tools as openai_responses_tools
 
-#: Providers this package can project today, in plan v1 D5 order. The alias
-#: above is per-provider because six modules each define a ``tools()`` (D5);
+#: Providers this package can project today, in plan v1 D5 order. The aliases
+#: above are per-provider because six modules each define a ``tools()`` (D5);
 #: a flat re-export would keep only the last one.
-PROVIDERS: Final[tuple[str, ...]] = ("openai_chat",)
+PROVIDERS: Final[tuple[str, ...]] = ("openai_chat", "openai_responses")
 
 __all__ = [
     "ALLOWLIST",
@@ -46,4 +47,5 @@ __all__ = [
     "PROVIDERS",
     "ProjectionError",
     "openai_chat_tools",
+    "openai_responses_tools",
 ]

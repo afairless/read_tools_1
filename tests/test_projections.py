@@ -47,6 +47,8 @@ from read_tools.projections import (
     _tables,
     openai_chat,
     openai_chat_tools,
+    openai_responses,
+    openai_responses_tools,
 )
 from read_tools.projections._errors import ProjectionError as PrivateProjectionError
 from read_tools.projections._schema import (
@@ -728,7 +730,7 @@ def _payload_values(value: Any) -> list[Any]:
 
 def test_providers_lists_only_the_adapters_that_exist() -> None:
     """``PROVIDERS`` grows with the adapters and never runs ahead of them (D5)."""
-    assert PROVIDERS == ("openai_chat",)
+    assert PROVIDERS == ("openai_chat", "openai_responses")
     assert set(PROVIDERS) <= set(EXPECTED_PROVIDERS)
 
 
@@ -808,3 +810,329 @@ def test_openai_chat_projection_re_raises_with_provider_and_tool_name() -> None:
     assert refused.value.tool_name == "invented"
     assert refused.value.reason == "keyword-not-canonical: format"
     assert "uuid" not in str(refused.value)
+
+
+# ---------------------------------------------------------------------------
+# openai_responses adapter (plan §5.2, §9.2)
+# ---------------------------------------------------------------------------
+
+#: The seven shipped tools that already satisfy Responses strict mode (§5.2):
+#: every property is required and every object sets ``additionalProperties``
+#: to ``False``. Measured against ``tools/tools.json``; the other sixteen carry
+#: optional parameters with defaults, which the API's strict mode forbids.
+EXPECTED_STRICT_COMPATIBLE: Final[frozenset[str]] = frozenset(
+    {
+        "command_available",
+        "read_env_var",
+        "service_status",
+        "memory_usage",
+        "load_average",
+        "git_show",
+        "calculator",
+    }
+)
+
+#: A synthetic parameter schema strict mode accepts: closed object, all
+#: properties required, one private keyword to strip.
+STRICT_COMPATIBLE_PARAMETERS: Final[dict[str, Any]] = {
+    "type": "object",
+    "additionalProperties": False,
+    "required": ["alpha"],
+    "properties": {
+        "alpha": {"type": "string", "minLength": 1, "x-validator": "query-string"},
+    },
+}
+
+
+def _schema_property_names(schema: Mapping[str, Any]) -> set[str]:
+    """Return every property name declared at any depth of ``schema``."""
+    names: set[str] = set()
+    stack: list[Mapping[str, Any]] = [schema]
+    while stack:
+        node = stack.pop()
+        properties = node.get("properties")
+        if isinstance(properties, Mapping):
+            names.update(properties)
+            stack.extend(child for child in properties.values() if isinstance(child, Mapping))
+        items = node.get("items")
+        if isinstance(items, Mapping):
+            stack.append(items)
+        elif isinstance(items, (list, tuple)):
+            stack.extend(child for child in items if isinstance(child, Mapping))
+    return names
+
+
+def _strict_tool(parameters: Mapping[str, Any]) -> CatalogTool:
+    """Return a synthetic tool carrying ``parameters`` (no catalog edit)."""
+    return CatalogTool(
+        name="synthetic",
+        category="test",
+        description="Synthetic tool.",
+        parameters=parameters,
+    )
+
+
+def test_openai_responses_projection_is_the_flat_envelope(shipped_catalog: Catalog) -> None:
+    """Exactly ``{type, name, description, parameters}`` -- flat, no nesting (§5.2)."""
+    tool = shipped_catalog.tool("read_file")
+    assert tool is not None
+
+    entry = openai_responses.to_tool(tool)
+
+    assert set(entry) == {"type", "name", "description", "parameters"}
+    assert entry["type"] == "function"
+    assert entry["name"] == tool.name
+    assert entry["description"] == tool.description
+    assert entry["parameters"] == public_schema(
+        tool.parameters, ALLOWLIST["openai_responses"], DROPS["openai_responses"]
+    )
+
+
+def test_openai_responses_tools_projects_one_payload_per_tool(
+    shipped_catalog: Catalog,
+) -> None:
+    """One element per tool, in catalog order, identical to the alias (§4)."""
+    payload = openai_responses_tools(shipped_catalog)
+
+    assert len(payload) == len(shipped_catalog.tools)
+    assert [entry["name"] for entry in payload] == list(shipped_catalog.tool_names)
+    assert payload == openai_responses.tools(shipped_catalog)
+    assert openai_responses_tools is openai_responses.tools
+
+
+def test_openai_responses_projection_omits_strict_by_default(
+    shipped_catalog: Catalog,
+) -> None:
+    """No ``strict`` key unless the caller asks for it (D6)."""
+    for entry in openai_responses_tools(shipped_catalog):
+        assert set(entry) == {"type", "name", "description", "parameters"}
+        assert "strict" not in entry
+
+
+def test_openai_responses_projection_carries_no_private_key(
+    shipped_catalog: Catalog,
+) -> None:
+    """No ``x-*`` survives at any depth, for every shipped tool (P1, §1.2)."""
+    for tool in shipped_catalog.tools:
+        try:
+            entry = openai_responses.to_tool(tool, strict=True)
+        except ProjectionError:
+            continue  # the sixteen strict-incompatible tools are covered below
+        parsed = json.loads(json.dumps(entry))
+        assert iter_private_keys(parsed) == frozenset()
+        assert "x-validator" not in json.dumps(parsed)
+
+
+def test_openai_responses_strict_is_opt_in_and_adds_exactly_one_key(
+    shipped_catalog: Catalog,
+) -> None:
+    """``strict=True`` appends ``strict: true`` to a compatible payload (D6)."""
+    tool = shipped_catalog.tool("calculator")
+    assert tool is not None
+
+    default = openai_responses.to_tool(tool)
+    strict = openai_responses.to_tool(tool, strict=True)
+
+    assert set(strict) == {"type", "name", "description", "parameters", "strict"}
+    assert strict["strict"] is True
+    assert {key: value for key, value in strict.items() if key != "strict"} == default
+    # ``tools(strict=True)`` forwards the option and fails on the first
+    # incompatible tool in catalog order (``command_available`` is first, so
+    # the whole shipped catalog is refused only later, at ``read_file``).
+    with pytest.raises(ProjectionError) as refused:
+        openai_responses.tools(shipped_catalog, strict=True)
+    assert refused.value.provider == "openai_responses"
+
+
+def test_only_the_pinned_tools_are_strict_compatible(shipped_catalog: Catalog) -> None:
+    """The measured strict-compatible set is pinned test-side (§5.2)."""
+    compatible: set[str] = set()
+    for tool in shipped_catalog.tools:
+        try:
+            openai_responses.to_tool(tool, strict=True)
+        except ProjectionError:
+            continue
+        compatible.add(tool.name)
+
+    assert compatible == set(EXPECTED_STRICT_COMPATIBLE)
+
+
+def test_openai_responses_strict_refusal_names_the_first_offending_property(
+    shipped_catalog: Catalog,
+) -> None:
+    """``read_file``'s first optional argument is named; no value is echoed."""
+    tool = shipped_catalog.tool("read_file")
+    assert tool is not None
+
+    with pytest.raises(ProjectionError) as refused:
+        openai_responses.to_tool(tool, strict=True)
+
+    assert refused.value.reason == "strict-optional-property: $.offset"
+    assert refused.value.provider == "openai_responses"
+    assert refused.value.tool_name == "read_file"
+    assert tool.description not in str(refused.value)
+
+
+def test_openai_responses_strict_refusals_name_a_property_of_that_tool(
+    shipped_catalog: Catalog,
+) -> None:
+    """Each of the other sixteen refusals names one of that tool's properties."""
+    for tool in shipped_catalog.tools:
+        if tool.name in EXPECTED_STRICT_COMPATIBLE:
+            continue
+        with pytest.raises(ProjectionError) as refused:
+            openai_responses.to_tool(tool, strict=True)
+        assert refused.value.tool_name == tool.name
+        reason_prefix, _, path = refused.value.reason.partition(": ")
+        assert reason_prefix in {
+            "strict-optional-property",
+            "strict-additional-properties",
+        }
+        leaf = path.rsplit(".", 1)[-1].removesuffix("[]")
+        assert leaf in _schema_property_names(tool.parameters) | {"$"}
+
+
+def test_openai_responses_strict_accepts_a_synthetic_closed_fixture() -> None:
+    """A closed object with every property required passes the check (§5.2)."""
+    tool = _strict_tool(STRICT_COMPATIBLE_PARAMETERS)
+
+    entry = openai_responses.to_tool(tool, strict=True)
+
+    assert entry["strict"] is True
+    assert entry["parameters"] == {
+        "type": "object",
+        "additionalProperties": False,
+        "required": ["alpha"],
+        "properties": {"alpha": {"type": "string", "minLength": 1}},
+    }
+    assert iter_private_keys(entry["parameters"]) == frozenset()
+
+
+def test_openai_responses_strict_names_a_nested_optional_property() -> None:
+    """The check walks every object level, not only the root (§5.2)."""
+    tool = _strict_tool(
+        {
+            "type": "object",
+            "additionalProperties": False,
+            "required": ["filters"],
+            "properties": {
+                "filters": {
+                    "type": "object",
+                    "additionalProperties": False,
+                    "required": [],
+                    "properties": {"limit": {"type": "integer"}},
+                }
+            },
+        }
+    )
+
+    with pytest.raises(ProjectionError) as refused:
+        openai_responses.to_tool(tool, strict=True)
+
+    assert refused.value.reason == "strict-optional-property: $.filters.limit"
+
+
+def test_openai_responses_strict_requires_a_closed_root_object() -> None:
+    """``additionalProperties`` must be ``False``; the reason names the level."""
+    tool = _strict_tool(
+        {
+            "type": "object",
+            "required": ["alpha"],
+            "properties": {"alpha": {"type": "string"}},
+        }
+    )
+
+    with pytest.raises(ProjectionError) as refused:
+        openai_responses.to_tool(tool, strict=True)
+
+    assert refused.value.reason == "strict-additional-properties: $"
+
+
+def test_openai_responses_strict_walks_array_items() -> None:
+    """An object inside ``items`` is checked at its own level (§5.2)."""
+    tool = _strict_tool(
+        {
+            "type": "object",
+            "additionalProperties": False,
+            "required": ["rows"],
+            "properties": {
+                "rows": {
+                    "type": "array",
+                    "items": {
+                        "type": "object",
+                        "additionalProperties": False,
+                        "required": [],
+                        "properties": {"id": {"type": "integer"}},
+                    },
+                }
+            },
+        }
+    )
+
+    with pytest.raises(ProjectionError) as refused:
+        openai_responses.to_tool(tool, strict=True)
+
+    assert refused.value.reason == "strict-optional-property: $.rows[].id"
+
+
+def test_openai_responses_strict_projection_is_deterministic_and_detached(
+    shipped_catalog: Catalog,
+) -> None:
+    """Two calls are equal and a mutated payload cannot reach the catalog (P3)."""
+    tool = shipped_catalog.tool("calculator")
+    assert tool is not None
+    expected = openai_responses.to_tool(tool, strict=True)
+
+    mutated = openai_responses.to_tool(tool, strict=True)
+    mutated["parameters"]["properties"]["invented"] = {"type": "string"}
+
+    assert "invented" not in tool.parameters["properties"]
+    assert openai_responses.to_tool(tool, strict=True) == expected
+
+
+def test_openai_responses_projection_re_raises_filter_refusal_with_context() -> None:
+    """A context-free refusal gains both identifiers and echoes no value (§3.2)."""
+    tool = _strict_tool({"type": "object", "format": "uuid"})
+
+    with pytest.raises(ProjectionError) as refused:
+        openai_responses.to_tool(tool)
+
+    assert refused.value.provider == "openai_responses"
+    assert refused.value.tool_name == "synthetic"
+    assert refused.value.reason == "keyword-not-canonical: format"
+    assert "uuid" not in str(refused.value)
+
+
+def test_openai_responses_strict_walks_a_list_form_items_schema() -> None:
+    """Tuple-form ``items`` is visited element by element (§3.2 recursion)."""
+    tool = _strict_tool(
+        {
+            "type": "object",
+            "additionalProperties": False,
+            "required": ["pair"],
+            "properties": {
+                "pair": {
+                    "type": "array",
+                    "items": [
+                        {
+                            "type": "object",
+                            "additionalProperties": False,
+                            "required": ["alpha"],
+                            "properties": {"alpha": {"type": "string"}},
+                        },
+                        {
+                            "type": "object",
+                            "additionalProperties": False,
+                            "required": [],
+                            "properties": {"beta": {"type": "string"}},
+                        },
+                    ],
+                }
+            },
+        }
+    )
+
+    with pytest.raises(ProjectionError) as refused:
+        openai_responses.to_tool(tool, strict=True)
+
+    assert refused.value.reason == "strict-optional-property: $.pair[].beta"
