@@ -20,10 +20,13 @@ cannot pass by omission:
 * the registry dispatches all six providers, refuses an unknown name by listing
   ``PROVIDERS`` and never falls back (§4, §11);
 * the shared invariant matrix walks every ``PROVIDERS x catalog.tools`` payload
-  for P1 to P5, structurally rather than by substring (D14, §9.1).
+  for P1 to P5, structurally rather than by substring (D14, §9.1);
+* the drift guard (§6.3) walks ``PROVIDERS x EXPECTED_TOOL_NAMES`` and fails with
+  the provider and the keyword when the catalog and the tables disagree;
+* one committed golden per provider pins the whole ``read_file`` payload (§9.4).
 
-The drift guard and golden payloads arrive with the final verification step
-(§6.3, §9.4).
+``EXPECTED_TOOL_NAMES`` is imported from ``tests/test_tools_json.py`` and never
+redefined here, so the two suites cannot drift apart.
 """
 
 from __future__ import annotations
@@ -107,6 +110,11 @@ EXPECTED_PARAMETER_KEYWORDS: Final[frozenset[str]] = frozenset(
         "x-validator",
     }
 )
+
+#: Golden payloads, one per provider for one tool (§9.4). A deliberate catalog
+#: change regenerates them; the comparison parses JSON, so formatting is not a
+#: gate.
+GOLDEN_ROOT: Final[Path] = Path(__file__).resolve().parent / "fixtures" / "projections"
 
 
 # ---------------------------------------------------------------------------
@@ -227,18 +235,6 @@ def test_all_six_providers_have_an_allowlist_and_a_drop_table() -> None:
     """A missing provider row would make every projection of it a KeyError."""
     assert set(ALLOWLIST) == set(EXPECTED_PROVIDERS)
     assert set(DROPS) == set(EXPECTED_PROVIDERS)
-
-
-@pytest.mark.parametrize("provider", EXPECTED_PROVIDERS)
-def test_a_keyword_is_kept_or_dropped_but_never_both(provider: str) -> None:
-    """The tables are a partition: keeping and dropping the same keyword is a bug."""
-    assert ALLOWLIST[provider] & DROPS[provider] == frozenset()
-
-
-@pytest.mark.parametrize("provider", EXPECTED_PROVIDERS)
-def test_the_tables_are_total_over_the_canonical_vocabulary(provider: str) -> None:
-    """§6.3: nothing canonical may fall between the two tables, unnoticed."""
-    assert ALLOWLIST[provider] | DROPS[provider] == CANONICAL_KEYWORDS
 
 
 def test_gemini_is_the_only_target_that_drops_additional_properties() -> None:
@@ -744,19 +740,6 @@ def _payload_values(value: Any) -> list[Any]:
     return found
 
 
-def test_providers_lists_only_the_adapters_that_exist() -> None:
-    """``PROVIDERS`` is finalised to the six shipped adapters (D5)."""
-    assert PROVIDERS == (
-        "openai_chat",
-        "openai_responses",
-        "anthropic",
-        "gemini",
-        "bedrock",
-        "mcp",
-    )
-    assert set(PROVIDERS) <= set(EXPECTED_PROVIDERS)
-
-
 def test_openai_chat_projection_is_the_chat_envelope(shipped_catalog: Catalog) -> None:
     """Exactly ``{type, function}`` with exactly three ``function`` keys (§5.1)."""
     tool = shipped_catalog.tool("read_file")
@@ -773,66 +756,6 @@ def test_openai_chat_projection_is_the_chat_envelope(shipped_catalog: Catalog) -
     assert function["parameters"] == public_schema(
         tool.parameters, ALLOWLIST["openai_chat"], DROPS["openai_chat"]
     )
-
-
-def test_openai_chat_tools_projects_one_payload_per_tool(shipped_catalog: Catalog) -> None:
-    """One element per tool, in catalog order, identical to the alias (§4)."""
-    payload = openai_chat_tools(shipped_catalog)
-
-    assert len(payload) == len(shipped_catalog.tools)
-    assert [entry["function"]["name"] for entry in payload] == list(shipped_catalog.tool_names)
-    assert payload == openai_chat.tools(shipped_catalog)
-    assert payload == openai_chat_tools(shipped_catalog)
-
-
-def test_openai_chat_projection_carries_no_private_key(shipped_catalog: Catalog) -> None:
-    """No ``x-*`` survives at any depth, for every shipped tool (P1, §1.2)."""
-    for entry in openai_chat_tools(shipped_catalog):
-        parsed = json.loads(json.dumps(entry))
-        assert iter_private_keys(parsed) == frozenset()
-        assert "x-validator" not in json.dumps(parsed)
-
-
-def test_openai_chat_projection_never_carries_a_validator_name(
-    shipped_catalog: Catalog,
-) -> None:
-    """No payload value equals a validator name, structurally not by substring (D14)."""
-    validator_names = set(VALIDATOR_NAMES)
-    for entry in openai_chat_tools(shipped_catalog):
-        assert not (set(_payload_values(entry)) & validator_names)
-
-
-def test_openai_chat_projection_cannot_reach_the_catalog(shipped_catalog: Catalog) -> None:
-    """Mutating the payload leaves both the tool and a fresh projection intact (P3)."""
-    tool = shipped_catalog.tool("read_file")
-    assert tool is not None
-    expected = tool.parameters["properties"]["path"]["maxLength"]
-
-    payload = openai_chat.to_tool(tool)
-    payload["function"]["parameters"]["properties"]["path"]["maxLength"] = 1
-
-    assert tool.parameters["properties"]["path"]["maxLength"] == expected
-    assert tool.parameters["properties"]["path"]["x-validator"] == "sandboxed-path"
-    fresh = openai_chat.to_tool(tool)
-    assert fresh["function"]["parameters"]["properties"]["path"]["maxLength"] == expected
-
-
-def test_openai_chat_projection_re_raises_with_provider_and_tool_name() -> None:
-    """A context-free refusal gains both identifiers and echoes no value (§3.2)."""
-    tool = CatalogTool(
-        name="invented",
-        category="test",
-        description="Synthetic tool.",
-        parameters={"type": "object", "format": "uuid"},
-    )
-
-    with pytest.raises(ProjectionError) as refused:
-        openai_chat.to_tool(tool)
-
-    assert refused.value.provider == "openai_chat"
-    assert refused.value.tool_name == "invented"
-    assert refused.value.reason == "keyword-not-canonical: format"
-    assert "uuid" not in str(refused.value)
 
 
 # ---------------------------------------------------------------------------
@@ -895,6 +818,21 @@ def _strict_tool(parameters: Mapping[str, Any]) -> CatalogTool:
     )
 
 
+def _context_free_tool() -> CatalogTool:
+    """Return a tool whose parameters carry one non-canonical keyword (§3.2).
+
+    Shaped so every adapter reaches its filter: ``mcp`` needs an object
+    ``returns`` and every provider must be able to express the name.
+    """
+    return CatalogTool(
+        name="synthetic",
+        category="test",
+        description="Synthetic tool.",
+        parameters={"type": "object", "format": "uuid"},
+        returns={"type": "object", "properties": {}, "additionalProperties": False},
+    )
+
+
 def test_openai_responses_projection_is_the_flat_envelope(shipped_catalog: Catalog) -> None:
     """Exactly ``{type, name, description, parameters}`` -- flat, no nesting (§5.2)."""
     tool = shipped_catalog.tool("read_file")
@@ -911,18 +849,6 @@ def test_openai_responses_projection_is_the_flat_envelope(shipped_catalog: Catal
     )
 
 
-def test_openai_responses_tools_projects_one_payload_per_tool(
-    shipped_catalog: Catalog,
-) -> None:
-    """One element per tool, in catalog order, identical to the alias (§4)."""
-    payload = openai_responses_tools(shipped_catalog)
-
-    assert len(payload) == len(shipped_catalog.tools)
-    assert [entry["name"] for entry in payload] == list(shipped_catalog.tool_names)
-    assert payload == openai_responses.tools(shipped_catalog)
-    assert openai_responses_tools is openai_responses.tools
-
-
 def test_openai_responses_projection_omits_strict_by_default(
     shipped_catalog: Catalog,
 ) -> None:
@@ -932,10 +858,10 @@ def test_openai_responses_projection_omits_strict_by_default(
         assert "strict" not in entry
 
 
-def test_openai_responses_projection_carries_no_private_key(
+def test_openai_responses_strict_payload_carries_no_private_key(
     shipped_catalog: Catalog,
 ) -> None:
-    """No ``x-*`` survives at any depth, for every shipped tool (P1, §1.2)."""
+    """The opt-in ``strict`` payload strips ``x-*`` too (P1, §1.2, D6)."""
     for tool in shipped_catalog.tools:
         try:
             entry = openai_responses.to_tool(tool, strict=True)
@@ -1113,19 +1039,6 @@ def test_openai_responses_strict_projection_is_deterministic_and_detached(
     assert openai_responses.to_tool(tool, strict=True) == expected
 
 
-def test_openai_responses_projection_re_raises_filter_refusal_with_context() -> None:
-    """A context-free refusal gains both identifiers and echoes no value (§3.2)."""
-    tool = _strict_tool({"type": "object", "format": "uuid"})
-
-    with pytest.raises(ProjectionError) as refused:
-        openai_responses.to_tool(tool)
-
-    assert refused.value.provider == "openai_responses"
-    assert refused.value.tool_name == "synthetic"
-    assert refused.value.reason == "keyword-not-canonical: format"
-    assert "uuid" not in str(refused.value)
-
-
 def test_openai_responses_strict_walks_a_list_form_items_schema() -> None:
     """Tuple-form ``items`` is visited element by element (§3.2 recursion)."""
     tool = _strict_tool(
@@ -1165,9 +1078,13 @@ def test_openai_responses_strict_walks_a_list_form_items_schema() -> None:
 # anthropic adapter (plan §5.3, §9.2)
 # ---------------------------------------------------------------------------
 
-#: Names Anthropic's ``^[a-zA-Z0-9_-]{1,64}$`` rule must refuse (§5.3): one
-#: illegal character, and one legal character repeated past the length limit.
-EXPECTED_INVALID_ANTHROPIC_NAMES: Final[tuple[str, ...]] = (
+#: Providers whose name rule is ``^[a-zA-Z0-9_-]{1,64}$`` (§5.3, §5.5). They
+#: share the rule, so they share the fixtures that exercise it.
+NAME_RESTRICTED_PROVIDERS: Final[tuple[str, ...]] = ("anthropic", "bedrock")
+
+#: Names that rule must refuse: one illegal character, and one legal character
+#: repeated past the length limit.
+EXPECTED_INVALID_TOOL_NAMES: Final[tuple[str, ...]] = (
     "read-file!",
     "a" * 65,
 )
@@ -1187,99 +1104,6 @@ def test_anthropic_projection_is_the_tool_use_envelope(shipped_catalog: Catalog)
     assert entry["input_schema"] == public_schema(
         tool.parameters, ALLOWLIST["anthropic"], DROPS["anthropic"]
     )
-
-
-def test_anthropic_tools_projects_one_payload_per_tool(shipped_catalog: Catalog) -> None:
-    """One element per tool, in catalog order, identical to the alias (§4)."""
-    payload = anthropic_tools(shipped_catalog)
-
-    assert len(payload) == len(shipped_catalog.tools)
-    assert [entry["name"] for entry in payload] == list(shipped_catalog.tool_names)
-    assert payload == anthropic.tools(shipped_catalog)
-    assert anthropic_tools is anthropic.tools
-
-
-def test_anthropic_projection_carries_no_private_key(shipped_catalog: Catalog) -> None:
-    """No ``x-*`` survives at any depth, for every shipped tool (P1, §1.2)."""
-    for entry in anthropic_tools(shipped_catalog):
-        parsed = json.loads(json.dumps(entry))
-        assert iter_private_keys(parsed) == frozenset()
-        assert "x-validator" not in json.dumps(parsed)
-
-
-def test_anthropic_projection_keeps_additional_properties_false(
-    shipped_catalog: Catalog,
-) -> None:
-    """Anthropic accepts JSON Schema, so the closed-object constraint survives (§5.3)."""
-    tool = shipped_catalog.tool("read_file")
-    assert tool is not None
-    assert tool.parameters["additionalProperties"] is False
-
-    entry = anthropic.to_tool(tool)
-
-    assert entry["input_schema"]["additionalProperties"] is False
-
-
-def test_anthropic_projection_never_carries_a_validator_name(
-    shipped_catalog: Catalog,
-) -> None:
-    """No payload value equals a validator name, structurally not by substring (D14)."""
-    validator_names = set(VALIDATOR_NAMES)
-    for entry in anthropic_tools(shipped_catalog):
-        assert not (set(_payload_values(entry)) & validator_names)
-
-
-@pytest.mark.parametrize("name", EXPECTED_INVALID_ANTHROPIC_NAMES)
-def test_anthropic_projection_refuses_a_name_it_cannot_express(name: str) -> None:
-    """A bad name is refused with context, never renamed (§5.3, D11)."""
-    tool = CatalogTool(
-        name=name,
-        category="test",
-        description="Synthetic tool.",
-        parameters={"type": "object", "additionalProperties": False},
-    )
-
-    with pytest.raises(ProjectionError) as refused:
-        anthropic.to_tool(tool)
-
-    assert refused.value.provider == "anthropic"
-    assert refused.value.tool_name == name
-    assert refused.value.reason == "name-shape"
-
-
-def test_anthropic_projection_accepts_every_shipped_name(shipped_catalog: Catalog) -> None:
-    """All 23 shipped names satisfy the Anthropic name rule (§5.3, A3)."""
-    projected = {entry["name"] for entry in anthropic_tools(shipped_catalog)}
-
-    assert projected == set(shipped_catalog.tool_names)
-
-
-def test_anthropic_projection_re_raises_filter_refusal_with_context() -> None:
-    """A context-free filter refusal gains both identifiers and echoes no value (§3.2)."""
-    tool = _strict_tool({"type": "object", "format": "uuid"})
-
-    with pytest.raises(ProjectionError) as refused:
-        anthropic.to_tool(tool)
-
-    assert refused.value.provider == "anthropic"
-    assert refused.value.tool_name == "synthetic"
-    assert refused.value.reason == "keyword-not-canonical: format"
-    assert "uuid" not in str(refused.value)
-
-
-def test_anthropic_projection_cannot_reach_the_catalog(shipped_catalog: Catalog) -> None:
-    """Mutating the payload leaves both the tool and a fresh projection intact (P3)."""
-    tool = shipped_catalog.tool("read_file")
-    assert tool is not None
-    expected = tool.parameters["properties"]["path"]["maxLength"]
-
-    payload = anthropic.to_tool(tool)
-    payload["input_schema"]["properties"]["path"]["maxLength"] = 1
-
-    assert tool.parameters["properties"]["path"]["maxLength"] == expected
-    assert tool.parameters["properties"]["path"]["x-validator"] == "sandboxed-path"
-    fresh = anthropic.to_tool(tool)
-    assert fresh["input_schema"]["properties"]["path"]["maxLength"] == expected
 
 
 # ---------------------------------------------------------------------------
@@ -1336,19 +1160,6 @@ def test_gemini_projection_is_the_bare_function_declarations_fragment(
         assert set(declaration) == {"name", "description", "parameters"}
 
 
-def test_gemini_declarations_are_one_per_tool_in_catalog_order(
-    shipped_catalog: Catalog,
-) -> None:
-    """One declaration per tool, in catalog order, identical to the alias (§4)."""
-    payload = gemini_tools(shipped_catalog)
-
-    assert [entry["name"] for entry in payload["functionDeclarations"]] == list(
-        shipped_catalog.tool_names
-    )
-    assert payload == gemini.tools(shipped_catalog)
-    assert gemini_tools is gemini.tools
-
-
 def test_gemini_types_are_the_uppercase_enum_members(shipped_catalog: Catalog) -> None:
     """Every ``type`` in every declaration is an uppercase Gemini member (§5.4)."""
     for declaration in _declarations(shipped_catalog):
@@ -1391,14 +1202,6 @@ def test_gemini_projection_drops_additional_properties_everywhere(
         assert "additionalProperties" not in iter_keywords(declaration["parameters"])
 
 
-def test_gemini_projection_carries_no_private_key(shipped_catalog: Catalog) -> None:
-    """No ``x-*`` survives at any depth, for every shipped tool (P1, §1.2)."""
-    for declaration in _declarations(shipped_catalog):
-        parsed = json.loads(json.dumps(declaration))
-        assert iter_private_keys(parsed) == frozenset()
-        assert "x-validator" not in json.dumps(parsed)
-
-
 def test_gemini_projection_keeps_the_documented_keywords(shipped_catalog: Catalog) -> None:
     """Everything else the provider can express survives verbatim (§5.4)."""
     tool = shipped_catalog.tool("read_file")
@@ -1413,27 +1216,6 @@ def test_gemini_projection_keeps_the_documented_keywords(shipped_catalog: Catalo
         parameters["properties"]["path"]["description"]
         == (tool.parameters["properties"]["path"]["description"])
     )
-
-
-def test_gemini_projection_never_carries_a_validator_name(shipped_catalog: Catalog) -> None:
-    """No payload value equals a validator name, structurally not by substring (D14)."""
-    validator_names = set(VALIDATOR_NAMES)
-    for declaration in _declarations(shipped_catalog):
-        assert not (set(_payload_values(declaration)) & validator_names)
-
-
-def test_gemini_projection_cannot_reach_the_catalog(shipped_catalog: Catalog) -> None:
-    """Mutating the declaration leaves the tool and a fresh projection intact (P3)."""
-    tool = shipped_catalog.tool("read_file")
-    assert tool is not None
-    expected = tool.parameters["properties"]["path"]["maxLength"]
-
-    declaration = gemini.to_tool(tool)
-    declaration["parameters"]["properties"]["path"]["maxLength"] = 1
-
-    assert tool.parameters["properties"]["path"]["maxLength"] == expected
-    assert tool.parameters["properties"]["path"]["x-validator"] == "sandboxed-path"
-    assert gemini.to_tool(tool)["parameters"]["properties"]["path"]["maxLength"] == expected
 
 
 def test_gemini_normalises_a_nullable_union_to_type_plus_nullable() -> None:
@@ -1517,19 +1299,6 @@ def test_gemini_refuses_a_type_outside_its_enum() -> None:
     assert "uuid" not in str(refused.value)
 
 
-def test_gemini_projection_re_raises_filter_refusal_with_context() -> None:
-    """A context-free filter refusal gains both identifiers and echoes no value (§3.2)."""
-    tool = _strict_tool({"type": "object", "format": "uuid"})
-
-    with pytest.raises(ProjectionError) as refused:
-        gemini.to_tool(tool)
-
-    assert refused.value.provider == "gemini"
-    assert refused.value.tool_name == "synthetic"
-    assert refused.value.reason == "keyword-not-canonical: format"
-    assert "uuid" not in str(refused.value)
-
-
 @given(schema=CANONICAL_SCHEMAS)
 @settings(max_examples=100, deadline=None)
 def test_gemini_transformed_output_stays_inside_the_documented_subset(
@@ -1598,13 +1367,6 @@ def test_gemini_copies_a_non_schema_property_value_verbatim() -> None:
 # bedrock adapter (plan §5.5, §9.2)
 # ---------------------------------------------------------------------------
 
-#: Names Bedrock's ``[a-zA-Z0-9_-]{1,64}`` rule must refuse (§5.5): one illegal
-#: character, and one legal character repeated past the length limit.
-EXPECTED_INVALID_BEDROCK_NAMES: Final[tuple[str, ...]] = (
-    "read-file!",
-    "a" * 65,
-)
-
 
 def test_bedrock_projection_is_the_tool_spec_envelope(shipped_catalog: Catalog) -> None:
     """Exactly ``{toolSpec: {name, description, inputSchema: {json}}}`` (§5.5)."""
@@ -1636,99 +1398,6 @@ def test_bedrock_input_schema_json_is_a_mapping_not_a_string(
     assert isinstance(schema, dict)
     assert not isinstance(schema, str)
     assert schema["type"] == "object"
-
-
-def test_bedrock_tools_projects_one_payload_per_tool(shipped_catalog: Catalog) -> None:
-    """One element per tool, in catalog order, identical to the alias (§4)."""
-    payload = bedrock_tools(shipped_catalog)
-
-    assert len(payload) == len(shipped_catalog.tools)
-    assert [entry["toolSpec"]["name"] for entry in payload] == list(shipped_catalog.tool_names)
-    assert payload == bedrock.tools(shipped_catalog)
-    assert bedrock_tools is bedrock.tools
-
-
-def test_bedrock_projection_carries_no_private_key(shipped_catalog: Catalog) -> None:
-    """No ``x-*`` survives at any depth, for every shipped tool (P1, §1.2)."""
-    for entry in bedrock_tools(shipped_catalog):
-        parsed = json.loads(json.dumps(entry))
-        assert iter_private_keys(parsed) == frozenset()
-        assert "x-validator" not in json.dumps(parsed)
-
-
-def test_bedrock_projection_keeps_additional_properties_false(
-    shipped_catalog: Catalog,
-) -> None:
-    """Bedrock accepts JSON Schema, so the closed-object constraint survives (§5.5)."""
-    tool = shipped_catalog.tool("read_file")
-    assert tool is not None
-    assert tool.parameters["additionalProperties"] is False
-
-    schema = bedrock.to_tool(tool)["toolSpec"]["inputSchema"]["json"]
-
-    assert schema["additionalProperties"] is False
-
-
-def test_bedrock_projection_never_carries_a_validator_name(
-    shipped_catalog: Catalog,
-) -> None:
-    """No payload value equals a validator name, structurally not by substring (D14)."""
-    validator_names = set(VALIDATOR_NAMES)
-    for entry in bedrock_tools(shipped_catalog):
-        assert not (set(_payload_values(entry)) & validator_names)
-
-
-@pytest.mark.parametrize("name", EXPECTED_INVALID_BEDROCK_NAMES)
-def test_bedrock_projection_refuses_a_name_it_cannot_express(name: str) -> None:
-    """A bad name is refused with context, never renamed (§5.5, D11)."""
-    tool = CatalogTool(
-        name=name,
-        category="test",
-        description="Synthetic tool.",
-        parameters={"type": "object", "additionalProperties": False},
-    )
-
-    with pytest.raises(ProjectionError) as refused:
-        bedrock.to_tool(tool)
-
-    assert refused.value.provider == "bedrock"
-    assert refused.value.tool_name == name
-    assert refused.value.reason == "name-shape"
-
-
-def test_bedrock_projection_accepts_every_shipped_name(shipped_catalog: Catalog) -> None:
-    """All 23 shipped names satisfy the Bedrock name rule (§5.5, A3)."""
-    projected = {entry["toolSpec"]["name"] for entry in bedrock_tools(shipped_catalog)}
-
-    assert projected == set(shipped_catalog.tool_names)
-
-
-def test_bedrock_projection_re_raises_filter_refusal_with_context() -> None:
-    """A context-free filter refusal gains both identifiers and echoes no value (§3.2)."""
-    tool = _strict_tool({"type": "object", "format": "uuid"})
-
-    with pytest.raises(ProjectionError) as refused:
-        bedrock.to_tool(tool)
-
-    assert refused.value.provider == "bedrock"
-    assert refused.value.tool_name == "synthetic"
-    assert refused.value.reason == "keyword-not-canonical: format"
-    assert "uuid" not in str(refused.value)
-
-
-def test_bedrock_projection_cannot_reach_the_catalog(shipped_catalog: Catalog) -> None:
-    """Mutating the payload leaves the tool and a fresh projection intact (P3)."""
-    tool = shipped_catalog.tool("read_file")
-    assert tool is not None
-    expected = tool.parameters["properties"]["path"]["maxLength"]
-
-    payload = bedrock.to_tool(tool)
-    payload["toolSpec"]["inputSchema"]["json"]["properties"]["path"]["maxLength"] = 1
-
-    assert tool.parameters["properties"]["path"]["maxLength"] == expected
-    assert tool.parameters["properties"]["path"]["x-validator"] == "sandboxed-path"
-    fresh = bedrock.to_tool(tool)
-    assert fresh["toolSpec"]["inputSchema"]["json"]["properties"]["path"]["maxLength"] == expected
 
 
 # ---------------------------------------------------------------------------
@@ -1860,85 +1529,6 @@ def test_mcp_projection_omits_a_title_the_tool_does_not_declare(
 
     assert set(entry) == {"name", "description", "inputSchema", "outputSchema", "annotations"}
     assert entry["annotations"] == EXPECTED_MCP_ANNOTATIONS
-
-
-def test_mcp_projection_keeps_additional_properties_false(
-    shipped_catalog: Catalog,
-) -> None:
-    """MCP accepts JSON Schema, so the closed-object constraint survives (§6.2)."""
-    tool = shipped_catalog.tool("read_file")
-    assert tool is not None
-
-    entry = mcp.to_tool(tool)
-
-    assert entry["inputSchema"]["additionalProperties"] is False
-    assert entry["outputSchema"]["additionalProperties"] is False
-
-
-def test_mcp_tools_projects_one_payload_per_tool(shipped_catalog: Catalog) -> None:
-    """One declaration per tool, in catalog order, identical to the alias (§4)."""
-    payload = mcp_tools(shipped_catalog)
-
-    assert len(payload) == len(shipped_catalog.tools)
-    assert [entry["name"] for entry in payload] == list(shipped_catalog.tool_names)
-    assert payload == mcp.tools(shipped_catalog)
-    assert mcp_tools is mcp.tools
-
-
-def test_mcp_projection_carries_no_private_key(shipped_catalog: Catalog) -> None:
-    """No ``x-*`` survives at any depth, in either schema (P1, §1.2)."""
-    for entry in mcp_tools(shipped_catalog):
-        parsed = json.loads(json.dumps(entry))
-        assert iter_private_keys(parsed) == frozenset()
-        assert "x-validator" not in json.dumps(parsed)
-
-
-def test_mcp_projection_never_carries_a_validator_name(shipped_catalog: Catalog) -> None:
-    """No payload value equals a validator name, structurally not by substring (D14)."""
-    validator_names = set(VALIDATOR_NAMES)
-    for entry in mcp_tools(shipped_catalog):
-        assert not (set(_payload_values(entry)) & validator_names)
-
-
-def test_mcp_projection_re_raises_filter_refusal_with_context() -> None:
-    """A context-free filter refusal gains both identifiers and echoes no value (§3.2)."""
-    tool = CatalogTool(
-        name="synthetic",
-        category="test",
-        description="Synthetic tool.",
-        parameters={"type": "object", "format": "uuid"},
-        returns={"type": "object", "properties": {}, "additionalProperties": False},
-    )
-
-    with pytest.raises(ProjectionError) as refused:
-        mcp.to_tool(tool)
-
-    assert refused.value.provider == "mcp"
-    assert refused.value.tool_name == "synthetic"
-    assert refused.value.reason == "keyword-not-canonical: format"
-    assert "uuid" not in str(refused.value)
-
-
-def test_mcp_projection_cannot_reach_the_catalog(shipped_catalog: Catalog) -> None:
-    """Mutating either schema leaves the tool and a fresh projection intact (P3)."""
-    tool = shipped_catalog.tool("read_file")
-    assert tool is not None
-    expected_max_length = tool.parameters["properties"]["path"]["maxLength"]
-    assert tool.returns is not None
-    expected_type = tool.returns["properties"]["content"]["type"]
-
-    payload = mcp.to_tool(tool)
-    payload["inputSchema"]["properties"]["path"]["maxLength"] = 1
-    payload["outputSchema"]["properties"]["content"]["type"] = "integer"
-    payload["annotations"]["readOnlyHint"] = False
-
-    assert tool.parameters["properties"]["path"]["maxLength"] == expected_max_length
-    assert tool.parameters["properties"]["path"]["x-validator"] == "sandboxed-path"
-    assert tool.returns["properties"]["content"]["type"] == expected_type
-    fresh = mcp.to_tool(tool)
-    assert fresh["inputSchema"]["properties"]["path"]["maxLength"] == expected_max_length
-    assert fresh["outputSchema"]["properties"]["content"]["type"] == expected_type
-    assert fresh["annotations"]["readOnlyHint"] is True
 
 
 # ---------------------------------------------------------------------------
@@ -2148,6 +1738,7 @@ def test_shared_matrix_p1_payloads_contain_no_private_key(
     for entry in _entries(provider, project_tools(shipped_catalog, provider)):
         parsed = json.loads(json.dumps(entry))
         assert iter_private_keys(parsed) == frozenset()
+        assert "x-validator" not in json.dumps(parsed)
 
 
 @pytest.mark.parametrize("provider", PROVIDERS)
@@ -2223,3 +1814,201 @@ def test_shared_matrix_one_payload_per_tool_in_catalog_order(
 
     assert len(entries) == EXPECTED_TOOL_COUNT
     assert [_entry_name(provider, entry) for entry in entries] == list(EXPECTED_TOOL_NAMES)
+
+
+# ---------------------------------------------------------------------------
+# Shared adapter behaviour (one assertion set, every provider)
+# ---------------------------------------------------------------------------
+
+#: Every provider except Gemini keeps ``additionalProperties`` (plan §6.2).
+ADDITIONAL_PROPERTIES_PROVIDERS: Final[tuple[str, ...]] = tuple(
+    provider for provider in PROVIDERS if provider != "gemini"
+)
+
+
+@pytest.mark.parametrize("provider", PROVIDERS)
+def test_every_adapter_re_raises_a_context_free_refusal_with_context(
+    provider: str,
+) -> None:
+    """A filter refusal gains both identifiers and echoes no schema value (§3.2)."""
+    with pytest.raises(ProjectionError) as refused:
+        project_tool(_context_free_tool(), provider)
+
+    assert refused.value.provider == provider
+    assert refused.value.tool_name == "synthetic"
+    assert refused.value.reason == "keyword-not-canonical: format"
+    assert "uuid" not in str(refused.value)
+
+
+@pytest.mark.parametrize("provider", NAME_RESTRICTED_PROVIDERS)
+@pytest.mark.parametrize("name", EXPECTED_INVALID_TOOL_NAMES)
+def test_a_name_restricted_adapter_refuses_a_name_it_cannot_express(
+    provider: str, name: str
+) -> None:
+    """A bad name is refused with context, never renamed (§5.3, §5.5, D11)."""
+    tool = CatalogTool(
+        name=name,
+        category="test",
+        description="Synthetic tool.",
+        parameters={"type": "object", "additionalProperties": False},
+    )
+
+    with pytest.raises(ProjectionError) as refused:
+        project_tool(tool, provider)
+
+    assert refused.value.provider == provider
+    assert refused.value.tool_name == name
+    assert refused.value.reason == "name-shape"
+
+
+@pytest.mark.parametrize("provider", NAME_RESTRICTED_PROVIDERS)
+def test_a_name_restricted_adapter_accepts_every_shipped_name(
+    shipped_catalog: Catalog, provider: str
+) -> None:
+    """All 23 shipped names satisfy the shared name rule (§5.3, §5.5, A3)."""
+    entries = _entries(provider, project_tools(shipped_catalog, provider))
+
+    assert {_entry_name(provider, entry) for entry in entries} == set(EXPECTED_TOOL_NAMES)
+
+
+@pytest.mark.parametrize("provider", ADDITIONAL_PROPERTIES_PROVIDERS)
+def test_a_json_schema_adapter_keeps_the_closed_object_constraint(
+    shipped_catalog: Catalog, provider: str
+) -> None:
+    """The closed-object constraint survives everywhere but Gemini's drop (§6.2)."""
+    tool = shipped_catalog.tool("read_file")
+    assert tool is not None
+    assert tool.parameters["additionalProperties"] is False
+
+    schemas = _entry_schemas(provider, project_tool(tool, provider))
+
+    assert schemas
+    for schema in schemas:
+        assert schema["additionalProperties"] is False
+
+
+# ---------------------------------------------------------------------------
+# Drift guard (plan §6.3, §11 criterion 7)
+# ---------------------------------------------------------------------------
+
+
+def _assert_drift_guard(
+    provider: str,
+    used: frozenset[str],
+    allowlist: frozenset[str] | None = None,
+    drops: frozenset[str] | None = None,
+) -> None:
+    """Assert §6.3's three properties for one provider and keyword set.
+
+    ``used`` is a parameter so the scratch tests below can remove an entry from
+    a copy of the tables and watch the guard go red; production calls pass only
+    the provider and the keywords the catalog actually uses.
+    """
+    kept = ALLOWLIST[provider] if allowlist is None else allowlist
+    dropped = DROPS[provider] if drops is None else drops
+
+    unrecorded = used - (kept | dropped)
+    assert not unrecorded, (
+        f"drift: {provider} neither keeps nor drops {sorted(unrecorded)}; "
+        "teach the provider or record the drop in _tables.py"
+    )
+    both = kept & dropped
+    assert not both, f"drift: {provider} both keeps and drops {sorted(both)}"
+    missing = CANONICAL_KEYWORDS - (kept | dropped)
+    assert not missing, (
+        f"drift: {provider} tables are not total over the canonical vocabulary; "
+        f"missing {sorted(missing)}"
+    )
+
+
+def _tool_keywords(tool: CatalogTool) -> frozenset[str]:
+    """Return every keyword the catalog schemas of ``tool`` use (§6.3)."""
+    used = iter_keywords(tool.parameters)
+    if tool.returns is not None:
+        used |= iter_keywords(tool.returns)
+    return used
+
+
+@pytest.mark.parametrize("provider", PROVIDERS)
+@pytest.mark.parametrize("tool_name", EXPECTED_TOOL_NAMES)
+def test_drift_guard_every_catalog_keyword_is_kept_or_documented(
+    shipped_catalog: Catalog, provider: str, tool_name: str
+) -> None:
+    """§6.3 over ``PROVIDERS x EXPECTED_TOOL_NAMES``: no keyword is omitted."""
+    tool = shipped_catalog.tool(tool_name)
+    assert tool is not None
+
+    _assert_drift_guard(provider, _tool_keywords(tool))
+
+
+def test_drift_guard_covers_every_published_provider_and_catalog_tool(
+    shipped_catalog: Catalog,
+) -> None:
+    """The parametrisation above is the whole matrix, not a sample (§6.3)."""
+    assert PROVIDERS == EXPECTED_PROVIDERS
+    assert tuple(shipped_catalog.tool_names) == EXPECTED_TOOL_NAMES
+    assert len(EXPECTED_TOOL_NAMES) == EXPECTED_TOOL_COUNT
+    for tool_name in EXPECTED_TOOL_NAMES:
+        assert shipped_catalog.tool(tool_name) is not None
+
+
+@pytest.mark.parametrize("provider", PROVIDERS)
+def test_drift_guard_goes_red_when_a_used_keyword_loses_both_entries(
+    shipped_catalog: Catalog, provider: str
+) -> None:
+    """Removing ``minLength`` from both tables fails, naming provider and keyword."""
+    tool = shipped_catalog.tool("read_file")
+    assert tool is not None
+    used = _tool_keywords(tool)
+    assert "minLength" in used
+
+    with pytest.raises(AssertionError, match=f"{provider}.*minLength"):
+        _assert_drift_guard(
+            provider,
+            used,
+            ALLOWLIST[provider] - {"minLength"},
+            DROPS[provider] - {"minLength"},
+        )
+
+
+@pytest.mark.parametrize("provider", PROVIDERS)
+def test_drift_guard_goes_red_when_the_tables_stop_being_total(provider: str) -> None:
+    """A canonical keyword in neither table fails, naming provider and keyword."""
+    with pytest.raises(AssertionError, match=f"{provider}.*enum"):
+        _assert_drift_guard(
+            provider,
+            frozenset(),
+            ALLOWLIST[provider] - {"enum"},
+            DROPS[provider] - {"enum"},
+        )
+
+
+# ---------------------------------------------------------------------------
+# Golden payloads (plan §9.4)
+# ---------------------------------------------------------------------------
+
+
+def _golden_path(provider: str, tool_name: str = "read_file") -> Path:
+    """Return the committed golden payload path for ``provider``."""
+    return GOLDEN_ROOT / provider / f"{tool_name}.json"
+
+
+def test_golden_payloads_cover_exactly_the_published_providers() -> None:
+    """One directory per provider, with no golden for an unpublished one (§9.4)."""
+    present = {path.parent.name for path in GOLDEN_ROOT.glob("*/read_file.json")}
+
+    assert present == set(PROVIDERS)
+    assert {path.name for path in GOLDEN_ROOT.iterdir()} == set(PROVIDERS)
+
+
+@pytest.mark.parametrize("provider", PROVIDERS)
+def test_golden_read_file_payload_matches_the_committed_fixture(
+    shipped_catalog: Catalog, provider: str
+) -> None:
+    """``read_file`` equals its golden everywhere, compared as parsed JSON (§9.4)."""
+    tool = shipped_catalog.tool("read_file")
+    assert tool is not None
+
+    golden = json.loads(_golden_path(provider).read_text(encoding="utf-8"))
+
+    assert project_tool(tool, provider) == golden

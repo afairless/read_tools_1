@@ -1,0 +1,71 @@
+{
+  "name": "read_file",
+  "title": "Read text file",
+  "description": "Returns at most limit lines of a UTF-8 text file starting at line offset.",
+  "inputSchema": {
+    "type": "object",
+    "additionalProperties": false,
+    "required": [
+      "path"
+    ],
+    "properties": {
+      "path": {
+        "type": "string",
+        "minLength": 1,
+        "maxLength": 4096,
+        "description": "Absolute or ~-relative path to a regular text file."
+      },
+      "offset": {
+        "type": "integer",
+        "minimum": 1,
+        "default": 1,
+        "description": "1-based first line to return."
+      },
+      "limit": {
+        "type": "integer",
+        "minimum": 1,
+        "maximum": 2000,
+        "default": 200,
+        "description": "Maximum number of lines."
+      }
+    }
+  },
+  "outputSchema": {
+    "type": "object",
+    "required": [
+      "path",
+      "lines",
+      "total_lines",
+      "truncated",
+      "content"
+    ],
+    "properties": {
+      "path": {
+        "type": "string"
+      },
+      "lines": {
+        "type": "integer"
+      },
+      "total_lines": {
+        "type": [
+          "integer",
+          "null"
+        ]
+      },
+      "truncated": {
+        "type": "boolean"
+      },
+      "content": {
+        "type": "string"
+      }
+    },
+    "additionalProperties": false
+  },
+  "annotations": {
+    "title": "Read text file",
+    "readOnlyHint": true,
+    "destructiveHint": false,
+    "idempotentHint": true,
+    "openWorldHint": false
+  }
+}

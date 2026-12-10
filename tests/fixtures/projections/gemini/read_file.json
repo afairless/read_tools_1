@@ -1,0 +1,31 @@
+{
+  "name": "read_file",
+  "description": "Returns at most limit lines of a UTF-8 text file starting at line offset.",
+  "parameters": {
+    "type": "OBJECT",
+    "required": [
+      "path"
+    ],
+    "properties": {
+      "path": {
+        "type": "STRING",
+        "minLength": 1,
+        "maxLength": 4096,
+        "description": "Absolute or ~-relative path to a regular text file."
+      },
+      "offset": {
+        "type": "INTEGER",
+        "minimum": 1,
+        "default": 1,
+        "description": "1-based first line to return."
+      },
+      "limit": {
+        "type": "INTEGER",
+        "minimum": 1,
+        "maximum": 2000,
+        "default": 200,
+        "description": "Maximum number of lines."
+      }
+    }
+  }
+}
