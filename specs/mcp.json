@@ -1,0 +1,2105 @@
+[
+  {
+    "name": "read_file",
+    "title": "Read text file",
+    "description": "Returns at most limit lines of a UTF-8 text file starting at line offset.",
+    "inputSchema": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "path"
+      ],
+      "properties": {
+        "path": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 4096,
+          "description": "Absolute or ~-relative path to a regular text file."
+        },
+        "offset": {
+          "type": "integer",
+          "minimum": 1,
+          "default": 1,
+          "description": "1-based first line to return."
+        },
+        "limit": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 2000,
+          "default": 200,
+          "description": "Maximum number of lines."
+        }
+      }
+    },
+    "outputSchema": {
+      "type": "object",
+      "required": [
+        "path",
+        "lines",
+        "total_lines",
+        "truncated",
+        "content"
+      ],
+      "properties": {
+        "path": {
+          "type": "string"
+        },
+        "lines": {
+          "type": "integer"
+        },
+        "total_lines": {
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "truncated": {
+          "type": "boolean"
+        },
+        "content": {
+          "type": "string"
+        }
+      },
+      "additionalProperties": false
+    },
+    "annotations": {
+      "title": "Read text file",
+      "readOnlyHint": true,
+      "destructiveHint": false,
+      "idempotentHint": true,
+      "openWorldHint": false
+    }
+  },
+  {
+    "name": "list_directory",
+    "title": "List directory",
+    "description": "Lists a directory breadth-first with deterministic ordering.",
+    "inputSchema": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "path"
+      ],
+      "properties": {
+        "path": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 4096,
+          "description": "Absolute or ~-relative directory path."
+        },
+        "depth": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 8,
+          "default": 1,
+          "description": "Levels of entries to emit, root children = 1."
+        },
+        "include_hidden": {
+          "type": "boolean",
+          "default": false,
+          "description": "Include names beginning with a dot."
+        },
+        "limit": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 1000,
+          "default": 1000,
+          "description": "Maximum number of entries to emit."
+        },
+        "sort": {
+          "type": "string",
+          "enum": [
+            "name",
+            "mtime",
+            "size"
+          ],
+          "default": "name",
+          "description": "Primary entry sort key."
+        },
+        "order": {
+          "type": "string",
+          "enum": [
+            "asc",
+            "desc"
+          ],
+          "default": "asc",
+          "description": "Sort direction."
+        }
+      }
+    },
+    "outputSchema": {
+      "type": "object",
+      "required": [
+        "path",
+        "entries",
+        "count",
+        "truncated"
+      ],
+      "properties": {
+        "path": {
+          "type": "string"
+        },
+        "entries": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+              "name": {
+                "type": "string"
+              },
+              "path": {
+                "type": "string"
+              },
+              "type": {
+                "type": "string"
+              },
+              "size": {
+                "type": "integer"
+              },
+              "mtime": {
+                "type": "number"
+              },
+              "mode": {
+                "type": "integer"
+              }
+            }
+          }
+        },
+        "count": {
+          "type": "integer"
+        },
+        "truncated": {
+          "type": "boolean"
+        }
+      },
+      "additionalProperties": false
+    },
+    "annotations": {
+      "title": "List directory",
+      "readOnlyHint": true,
+      "destructiveHint": false,
+      "idempotentHint": true,
+      "openWorldHint": false
+    }
+  },
+  {
+    "name": "stat_path",
+    "title": "Stat path",
+    "description": "Returns lstat metadata for a path without following symlinks.",
+    "inputSchema": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "path"
+      ],
+      "properties": {
+        "path": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 4096,
+          "description": "Absolute or ~-relative path to describe."
+        },
+        "resolve_names": {
+          "type": "boolean",
+          "default": false,
+          "description": "Resolve owner and group names via NSS."
+        }
+      }
+    },
+    "outputSchema": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "path",
+        "type",
+        "mode",
+        "size",
+        "uid",
+        "gid",
+        "user",
+        "group",
+        "mtime",
+        "ctime",
+        "atime",
+        "is_file",
+        "is_dir",
+        "is_symlink",
+        "is_fifo",
+        "is_socket",
+        "is_device"
+      ],
+      "properties": {
+        "path": {
+          "type": "string"
+        },
+        "type": {
+          "type": "string"
+        },
+        "mode": {
+          "type": "integer"
+        },
+        "size": {
+          "type": "integer"
+        },
+        "uid": {
+          "type": "integer"
+        },
+        "gid": {
+          "type": "integer"
+        },
+        "user": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "group": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "mtime": {
+          "type": "number"
+        },
+        "ctime": {
+          "type": "number"
+        },
+        "atime": {
+          "type": "number"
+        },
+        "is_file": {
+          "type": "boolean"
+        },
+        "is_dir": {
+          "type": "boolean"
+        },
+        "is_symlink": {
+          "type": "boolean"
+        },
+        "is_fifo": {
+          "type": "boolean"
+        },
+        "is_socket": {
+          "type": "boolean"
+        },
+        "is_device": {
+          "type": "boolean"
+        }
+      }
+    },
+    "annotations": {
+      "title": "Stat path",
+      "readOnlyHint": true,
+      "destructiveHint": false,
+      "idempotentHint": true,
+      "openWorldHint": false
+    }
+  },
+  {
+    "name": "read_structured_config",
+    "title": "Read structured config",
+    "description": "Parses a JSON, TOML or INI document and returns it or a subtree.",
+    "inputSchema": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "path",
+        "format"
+      ],
+      "properties": {
+        "path": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 4096,
+          "description": "Absolute or ~-relative path to a regular config file."
+        },
+        "format": {
+          "type": "string",
+          "enum": [
+            "json",
+            "toml",
+            "ini"
+          ],
+          "description": "Document syntax: json, toml or ini."
+        },
+        "key": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 512,
+          "description": "Optional dotted path to the subtree of interest."
+        }
+      }
+    },
+    "outputSchema": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "path",
+        "format",
+        "key",
+        "value"
+      ],
+      "properties": {
+        "path": {
+          "type": "string"
+        },
+        "format": {
+          "enum": [
+            "json",
+            "toml",
+            "ini"
+          ]
+        },
+        "key": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "value": {}
+      }
+    },
+    "annotations": {
+      "title": "Read structured config",
+      "readOnlyHint": true,
+      "destructiveHint": false,
+      "idempotentHint": true,
+      "openWorldHint": false
+    }
+  },
+  {
+    "name": "hash_file",
+    "title": "Hash file",
+    "description": "Returns the hex digest of a regular file, plus the number of bytes hashed and a complete flag.",
+    "inputSchema": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "path"
+      ],
+      "properties": {
+        "path": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 4096,
+          "description": "Absolute or ~-relative path to a regular file."
+        },
+        "algorithm": {
+          "type": "string",
+          "enum": [
+            "sha256",
+            "sha1",
+            "md5"
+          ],
+          "default": "sha256",
+          "description": "Hash algorithm; defaults to sha256."
+        }
+      }
+    },
+    "outputSchema": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "path",
+        "algorithm",
+        "digest",
+        "bytes_hashed",
+        "complete"
+      ],
+      "properties": {
+        "path": {
+          "type": "string"
+        },
+        "algorithm": {
+          "type": "string"
+        },
+        "digest": {
+          "type": "string"
+        },
+        "bytes_hashed": {
+          "type": "integer"
+        },
+        "complete": {
+          "type": "boolean"
+        }
+      }
+    },
+    "annotations": {
+      "title": "Hash file",
+      "readOnlyHint": true,
+      "destructiveHint": false,
+      "idempotentHint": true,
+      "openWorldHint": false
+    }
+  },
+  {
+    "name": "find_paths",
+    "title": "Find paths",
+    "description": "Finds entries under a root whose basename, relative path and kind match.",
+    "inputSchema": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "root",
+        "name_pattern"
+      ],
+      "properties": {
+        "root": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 4096,
+          "description": "Absolute or ~-relative directory to search."
+        },
+        "name_pattern": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 256,
+          "description": "Glob matched against each entry's basename."
+        },
+        "path_pattern": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 256,
+          "description": "Optional glob matched against the path relative to root."
+        },
+        "kind": {
+          "type": "string",
+          "enum": [
+            "file",
+            "dir",
+            "symlink",
+            "any"
+          ],
+          "default": "any",
+          "description": "Restrict matches to files, directories or symlinks."
+        },
+        "max_depth": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 8,
+          "default": 8,
+          "description": "Directory recursion depth, root children = 1."
+        },
+        "include_hidden": {
+          "type": "boolean",
+          "default": false,
+          "description": "Include names beginning with a dot."
+        },
+        "limit": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 1000,
+          "default": 1000,
+          "description": "Maximum number of matches to return."
+        }
+      }
+    },
+    "outputSchema": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "root",
+        "entries",
+        "count",
+        "truncated"
+      ],
+      "properties": {
+        "root": {
+          "type": "string"
+        },
+        "entries": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "name",
+              "path",
+              "relative_path",
+              "type",
+              "size",
+              "mtime",
+              "mode"
+            ],
+            "properties": {
+              "name": {
+                "type": "string"
+              },
+              "path": {
+                "type": "string"
+              },
+              "relative_path": {
+                "type": "string"
+              },
+              "type": {
+                "type": "string"
+              },
+              "size": {
+                "type": "integer"
+              },
+              "mtime": {
+                "type": "number"
+              },
+              "mode": {
+                "type": "integer"
+              }
+            }
+          }
+        },
+        "count": {
+          "type": "integer"
+        },
+        "truncated": {
+          "type": "boolean"
+        }
+      }
+    },
+    "annotations": {
+      "title": "Find paths",
+      "readOnlyHint": true,
+      "destructiveHint": false,
+      "idempotentHint": true,
+      "openWorldHint": false
+    }
+  },
+  {
+    "name": "search_text",
+    "title": "Search text",
+    "description": "Searches regular files under a root for a literal or regex query.",
+    "inputSchema": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "root",
+        "files_pattern",
+        "query"
+      ],
+      "properties": {
+        "root": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 4096,
+          "description": "Absolute or ~-relative directory to search."
+        },
+        "files_pattern": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 256,
+          "description": "Glob matched against each file's basename."
+        },
+        "query": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 256,
+          "description": "Literal text, or a regular expression when regex is true."
+        },
+        "regex": {
+          "type": "boolean",
+          "default": false,
+          "description": "Treat the query as a regular expression."
+        },
+        "case_sensitive": {
+          "type": "boolean",
+          "default": false,
+          "description": "Match case exactly instead of case-insensitively."
+        },
+        "context_lines": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 5,
+          "default": 0,
+          "description": "Neighbouring lines reported before and after each hit."
+        },
+        "max_matches": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 500,
+          "default": 500,
+          "description": "Maximum number of hits to report."
+        }
+      }
+    },
+    "outputSchema": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "root",
+        "query",
+        "regex",
+        "case_sensitive",
+        "matches",
+        "count",
+        "files_searched",
+        "truncated"
+      ],
+      "properties": {
+        "root": {
+          "type": "string"
+        },
+        "query": {
+          "type": "string"
+        },
+        "regex": {
+          "type": "boolean"
+        },
+        "case_sensitive": {
+          "type": "boolean"
+        },
+        "matches": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "path",
+              "relative_path",
+              "line",
+              "column",
+              "match",
+              "text",
+              "before",
+              "after"
+            ],
+            "properties": {
+              "path": {
+                "type": "string"
+              },
+              "relative_path": {
+                "type": "string"
+              },
+              "line": {
+                "type": "integer"
+              },
+              "column": {
+                "type": "integer"
+              },
+              "match": {
+                "type": "string"
+              },
+              "text": {
+                "type": "string"
+              },
+              "before": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              },
+              "after": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              }
+            }
+          }
+        },
+        "count": {
+          "type": "integer"
+        },
+        "files_searched": {
+          "type": "integer"
+        },
+        "truncated": {
+          "type": "boolean"
+        }
+      }
+    },
+    "annotations": {
+      "title": "Search text",
+      "readOnlyHint": true,
+      "destructiveHint": false,
+      "idempotentHint": true,
+      "openWorldHint": false
+    }
+  },
+  {
+    "name": "command_available",
+    "title": "Command available",
+    "description": "Reports whether a program exists on the sandboxed child PATH.",
+    "inputSchema": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "name"
+      ],
+      "properties": {
+        "name": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 64,
+          "pattern": "^[A-Za-z0-9._+-]{1,64}$",
+          "description": "Bare program name, without a path or leading dash."
+        }
+      }
+    },
+    "outputSchema": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "name",
+        "available",
+        "path",
+        "mode",
+        "size",
+        "elf"
+      ],
+      "properties": {
+        "name": {
+          "type": "string"
+        },
+        "available": {
+          "type": "boolean"
+        },
+        "path": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "mode": {
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "size": {
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "elf": {
+          "type": [
+            "object",
+            "null"
+          ],
+          "additionalProperties": false,
+          "required": [
+            "class",
+            "machine",
+            "interpreter"
+          ],
+          "properties": {
+            "class": {
+              "type": "string"
+            },
+            "machine": {
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "interpreter": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          }
+        }
+      }
+    },
+    "annotations": {
+      "title": "Command available",
+      "readOnlyHint": true,
+      "destructiveHint": false,
+      "idempotentHint": true,
+      "openWorldHint": false
+    }
+  },
+  {
+    "name": "list_env_names",
+    "title": "List environment names",
+    "description": "Lists sorted environment-variable names, never values.",
+    "inputSchema": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "prefix": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[A-Za-z_][A-Za-z0-9_]*$",
+          "description": "Optional leading identifier the name must start with."
+        }
+      }
+    },
+    "outputSchema": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "prefix",
+        "names"
+      ],
+      "properties": {
+        "prefix": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "names": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        }
+      }
+    },
+    "annotations": {
+      "title": "List environment names",
+      "readOnlyHint": true,
+      "destructiveHint": false,
+      "idempotentHint": true,
+      "openWorldHint": false
+    }
+  },
+  {
+    "name": "read_env_var",
+    "title": "Read environment variable",
+    "description": "Returns one exact environment variable, truncated at 4096 bytes.",
+    "inputSchema": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "name"
+      ],
+      "properties": {
+        "name": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[A-Za-z_][A-Za-z0-9_]{0,127}$",
+          "description": "Exact variable name; denied patterns and _FILE are refused."
+        }
+      }
+    },
+    "outputSchema": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "name",
+        "found",
+        "value",
+        "truncated"
+      ],
+      "properties": {
+        "name": {
+          "type": "string"
+        },
+        "found": {
+          "type": "boolean"
+        },
+        "value": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "truncated": {
+          "type": "boolean"
+        }
+      }
+    },
+    "annotations": {
+      "title": "Read environment variable",
+      "readOnlyHint": true,
+      "destructiveHint": false,
+      "idempotentHint": true,
+      "openWorldHint": false
+    }
+  },
+  {
+    "name": "service_status",
+    "title": "Service status",
+    "description": "Reports LoadState/ActiveState/SubState/UnitFileState/FragmentPath for a systemd unit. Never starts, stops, enables, or reloads anything.",
+    "inputSchema": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "unit"
+      ],
+      "properties": {
+        "unit": {
+          "type": "string",
+          "maxLength": 128,
+          "description": "Unit name, e.g. ssh.service. Must not start with '-'."
+        }
+      }
+    },
+    "outputSchema": {
+      "type": "object",
+      "description": "One snapshot of the requested systemd unit properties.",
+      "required": [
+        "load_state",
+        "active_state",
+        "sub_state",
+        "unit_file_state",
+        "fragment_path"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "load_state": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "systemd LoadState, e.g. loaded or not-found."
+        },
+        "active_state": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "systemd ActiveState, e.g. active or inactive."
+        },
+        "sub_state": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "systemd SubState, e.g. running or dead."
+        },
+        "unit_file_state": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "systemd UnitFileState, e.g. enabled or disabled."
+        },
+        "fragment_path": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "Path of the loaded unit file, if any."
+        }
+      }
+    },
+    "annotations": {
+      "title": "Service status",
+      "readOnlyHint": true,
+      "destructiveHint": false,
+      "idempotentHint": true,
+      "openWorldHint": false
+    }
+  },
+  {
+    "name": "list_installed_packages",
+    "title": "List installed packages",
+    "description": "Lists installed packages using one fixed read-only package-manager command. manager=auto detects the distribution from os-release and never executes a probe.",
+    "inputSchema": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "manager": {
+          "type": "string",
+          "enum": [
+            "auto",
+            "dpkg",
+            "rpm",
+            "pacman"
+          ],
+          "default": "auto",
+          "description": "Package manager to use. auto reads os-release, then the first allowlisted binary visible on the child PATH."
+        },
+        "limit": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 2000,
+          "default": 2000,
+          "description": "Maximum number of package records to emit."
+        }
+      }
+    },
+    "outputSchema": {
+      "type": "object",
+      "description": "Installed packages reported by one package manager.",
+      "required": [
+        "manager",
+        "packages",
+        "count",
+        "truncated"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "manager": {
+          "type": "string",
+          "enum": [
+            "dpkg",
+            "rpm",
+            "pacman"
+          ],
+          "description": "Package manager that answered the query."
+        },
+        "packages": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": [
+              "name",
+              "version"
+            ],
+            "additionalProperties": false,
+            "properties": {
+              "name": {
+                "type": "string",
+                "minLength": 1
+              },
+              "version": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              }
+            }
+          },
+          "description": "Package records sorted by name."
+        },
+        "count": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "Number of records in packages."
+        },
+        "truncated": {
+          "type": "boolean",
+          "description": "True when limit or the output cap stopped the listing."
+        }
+      }
+    },
+    "annotations": {
+      "title": "List installed packages",
+      "readOnlyHint": true,
+      "destructiveHint": false,
+      "idempotentHint": true,
+      "openWorldHint": false
+    }
+  },
+  {
+    "name": "disk_usage",
+    "title": "Disk usage",
+    "description": "Reports byte and inode totals for the filesystem holding path.",
+    "inputSchema": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "path": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 4096,
+          "default": "/",
+          "description": "Existing path on the filesystem to report; defaults to {cwd}."
+        }
+      }
+    },
+    "outputSchema": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "path",
+        "total_bytes",
+        "used_bytes",
+        "free_bytes",
+        "available_bytes",
+        "total_inodes",
+        "used_inodes",
+        "free_inodes",
+        "available_inodes",
+        "total_human",
+        "used_human",
+        "free_human",
+        "available_human"
+      ],
+      "properties": {
+        "path": {
+          "type": "string"
+        },
+        "total_bytes": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "used_bytes": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "free_bytes": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "available_bytes": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "total_inodes": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "used_inodes": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "free_inodes": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "available_inodes": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "total_human": {
+          "type": "string"
+        },
+        "used_human": {
+          "type": "string"
+        },
+        "free_human": {
+          "type": "string"
+        },
+        "available_human": {
+          "type": "string"
+        }
+      }
+    },
+    "annotations": {
+      "title": "Disk usage",
+      "readOnlyHint": true,
+      "destructiveHint": false,
+      "idempotentHint": true,
+      "openWorldHint": false
+    }
+  },
+  {
+    "name": "memory_usage",
+    "title": "Memory usage",
+    "description": "Reports memory and swap totals from /proc/meminfo in bytes.",
+    "inputSchema": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {}
+    },
+    "outputSchema": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "total_bytes",
+        "used_bytes",
+        "available_bytes",
+        "free_bytes",
+        "used_percent",
+        "available_percent",
+        "free_percent",
+        "swap_total_bytes",
+        "swap_used_bytes",
+        "swap_free_bytes",
+        "swap_used_percent",
+        "cached_bytes",
+        "buffers_bytes"
+      ],
+      "properties": {
+        "total_bytes": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "used_bytes": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "available_bytes": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "free_bytes": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "used_percent": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 100
+        },
+        "available_percent": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 100
+        },
+        "free_percent": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 100
+        },
+        "swap_total_bytes": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "swap_used_bytes": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "swap_free_bytes": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "swap_used_percent": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 100
+        },
+        "cached_bytes": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "buffers_bytes": {
+          "type": "integer",
+          "minimum": 0
+        }
+      }
+    },
+    "annotations": {
+      "title": "Memory usage",
+      "readOnlyHint": true,
+      "destructiveHint": false,
+      "idempotentHint": true,
+      "openWorldHint": false
+    }
+  },
+  {
+    "name": "load_average",
+    "title": "Load average",
+    "description": "Reports load averages, uptime and boot time without spawning uptime.",
+    "inputSchema": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {}
+    },
+    "outputSchema": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "load1",
+        "load5",
+        "load15",
+        "uptime_seconds",
+        "btime"
+      ],
+      "properties": {
+        "load1": {
+          "type": "number",
+          "minimum": 0
+        },
+        "load5": {
+          "type": "number",
+          "minimum": 0
+        },
+        "load15": {
+          "type": "number",
+          "minimum": 0
+        },
+        "uptime_seconds": {
+          "type": "number",
+          "minimum": 0
+        },
+        "btime": {
+          "type": "integer",
+          "minimum": 0
+        }
+      }
+    },
+    "annotations": {
+      "title": "Load average",
+      "readOnlyHint": true,
+      "destructiveHint": false,
+      "idempotentHint": true,
+      "openWorldHint": false
+    }
+  },
+  {
+    "name": "list_processes",
+    "title": "List processes",
+    "description": "Reports a sorted snapshot of processes from /proc.",
+    "inputSchema": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "sort": {
+          "type": "string",
+          "enum": [
+            "cpu",
+            "mem",
+            "pid"
+          ],
+          "default": "pid",
+          "description": "Primary process sort key."
+        },
+        "order": {
+          "type": "string",
+          "enum": [
+            "asc",
+            "desc"
+          ],
+          "default": "asc",
+          "description": "Sort direction."
+        },
+        "limit": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 200,
+          "default": 200,
+          "description": "Maximum number of processes to emit."
+        },
+        "fields": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 10,
+          "items": {
+            "type": "string",
+            "enum": [
+              "pid",
+              "comm",
+              "state",
+              "ppid",
+              "cpu_seconds",
+              "rss_bytes",
+              "vsize_bytes",
+              "threads",
+              "user",
+              "group"
+            ]
+          },
+          "description": "Closed subset of process-record fields to return."
+        },
+        "resolve_names": {
+          "type": "boolean",
+          "default": false,
+          "description": "Resolve user and group names via NSS."
+        }
+      }
+    },
+    "outputSchema": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "processes",
+        "count",
+        "truncated"
+      ],
+      "properties": {
+        "processes": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+              "pid": {
+                "type": "integer"
+              },
+              "comm": {
+                "type": "string"
+              },
+              "state": {
+                "type": "string"
+              },
+              "ppid": {
+                "type": "integer"
+              },
+              "cpu_seconds": {
+                "type": "number",
+                "minimum": 0
+              },
+              "rss_bytes": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "vsize_bytes": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "threads": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "user": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "group": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              }
+            }
+          }
+        },
+        "count": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "truncated": {
+          "type": "boolean"
+        }
+      }
+    },
+    "annotations": {
+      "title": "List processes",
+      "readOnlyHint": true,
+      "destructiveHint": false,
+      "idempotentHint": true,
+      "openWorldHint": false
+    }
+  },
+  {
+    "name": "git_log",
+    "title": "Git commit history",
+    "description": "Lists recent commits of a local git repository with one fixed read-only git log command. Never stages, commits, checks out, fetches, or runs a hook, pager, or external diff program.",
+    "inputSchema": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "repo_path"
+      ],
+      "properties": {
+        "repo_path": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 4096,
+          "description": "Repository working tree to inspect. Must not start with '-'."
+        },
+        "revision": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "default": "HEAD",
+          "description": "Revision to start from, e.g. HEAD, HEAD~3, a branch or tag."
+        },
+        "count": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 200,
+          "default": 25,
+          "description": "Maximum number of commits to return (1-200)."
+        }
+      }
+    },
+    "outputSchema": {
+      "type": "object",
+      "description": "Recent commits of one repository, newest first.",
+      "required": [
+        "repo_path",
+        "revision",
+        "count",
+        "commits",
+        "truncated"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "repo_path": {
+          "type": "string",
+          "description": "Validated repository working tree the child ran in."
+        },
+        "revision": {
+          "type": "string",
+          "description": "Validated revision the listing started from."
+        },
+        "count": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "Number of records in commits."
+        },
+        "commits": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": [
+              "sha",
+              "author",
+              "email",
+              "date",
+              "subject"
+            ],
+            "additionalProperties": false,
+            "properties": {
+              "sha": {
+                "type": "string",
+                "description": "Full hex object name (%H)."
+              },
+              "author": {
+                "type": "string",
+                "description": "Author name (%an)."
+              },
+              "email": {
+                "type": "string",
+                "description": "Author email (%ae)."
+              },
+              "date": {
+                "type": "string",
+                "description": "Author date, strict ISO 8601 (%aI)."
+              },
+              "subject": {
+                "type": "string",
+                "description": "First line of the message (%s)."
+              }
+            }
+          },
+          "description": "Commit records, newest first."
+        },
+        "truncated": {
+          "type": "boolean",
+          "description": "True when the output cap stopped the listing."
+        }
+      }
+    },
+    "annotations": {
+      "title": "Git commit history",
+      "readOnlyHint": true,
+      "destructiveHint": false,
+      "idempotentHint": true,
+      "openWorldHint": false
+    }
+  },
+  {
+    "name": "git_diff",
+    "title": "Git worktree diff",
+    "description": "Shows the unified diff of a local git repository worktree or index with one fixed read-only git diff command. Never stages, commits, checks out, or runs a hook, pager, external diff program, or text conversion filter.",
+    "inputSchema": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "repo_path"
+      ],
+      "properties": {
+        "repo_path": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 4096,
+          "description": "Repository working tree to inspect. Must not start with '-'."
+        },
+        "staged": {
+          "type": "boolean",
+          "default": false,
+          "description": "Compare the staged index against HEAD instead of the worktree against the index."
+        },
+        "path": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 4096,
+          "description": "Repository-relative path to restrict the diff to. Absent means the whole worktree."
+        }
+      }
+    },
+    "outputSchema": {
+      "type": "object",
+      "description": "Unified diff of one repository worktree or index.",
+      "required": [
+        "repo_path",
+        "staged",
+        "path",
+        "text",
+        "bytes",
+        "lines",
+        "truncated"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "repo_path": {
+          "type": "string",
+          "description": "Validated repository working tree the child ran in."
+        },
+        "staged": {
+          "type": "boolean",
+          "description": "True when the index was compared against HEAD."
+        },
+        "path": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "Validated repository-relative path the diff was restricted to, or null for the whole worktree."
+        },
+        "text": {
+          "type": "string",
+          "description": "Diff text exactly as the sanitised child produced it."
+        },
+        "bytes": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "Length of text in UTF-8 bytes."
+        },
+        "lines": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "Number of lines in text."
+        },
+        "truncated": {
+          "type": "boolean",
+          "description": "True when the output cap stopped the diff."
+        }
+      }
+    },
+    "annotations": {
+      "title": "Git worktree diff",
+      "readOnlyHint": true,
+      "destructiveHint": false,
+      "idempotentHint": true,
+      "openWorldHint": false
+    }
+  },
+  {
+    "name": "git_show",
+    "title": "Git object contents",
+    "description": "Shows the contents or commit display of one git object with one fixed read-only git show command. Never stages, commits, checks out, or runs a hook, pager, external diff program, or text conversion filter.",
+    "inputSchema": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "repo_path",
+        "revision"
+      ],
+      "properties": {
+        "repo_path": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 4096,
+          "description": "Repository working tree to inspect. Must not start with '-'."
+        },
+        "revision": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "description": "Revision to show, e.g. HEAD, HEAD~2, a branch, a tag or a hex object name."
+        }
+      }
+    },
+    "outputSchema": {
+      "type": "object",
+      "description": "The contents or commit display of one git object.",
+      "required": [
+        "repo_path",
+        "revision",
+        "text",
+        "bytes",
+        "lines",
+        "truncated"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "repo_path": {
+          "type": "string",
+          "description": "Validated repository working tree the child ran in."
+        },
+        "revision": {
+          "type": "string",
+          "description": "Validated revision whose object was shown."
+        },
+        "text": {
+          "type": "string",
+          "description": "Output exactly as the sanitised child produced it."
+        },
+        "bytes": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "Length of text in UTF-8 bytes."
+        },
+        "lines": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "Number of lines in text."
+        },
+        "truncated": {
+          "type": "boolean",
+          "description": "True when the output cap stopped the display."
+        }
+      }
+    },
+    "annotations": {
+      "title": "Git object contents",
+      "readOnlyHint": true,
+      "destructiveHint": false,
+      "idempotentHint": true,
+      "openWorldHint": false
+    }
+  },
+  {
+    "name": "sqlite_schema",
+    "title": "SQLite schema listing",
+    "description": "Lists the tables and views of a local SQLite database with fixed read-only statements. Each table's column count comes from PRAGMA table_info. Never creates, alters, writes, or locks the database.",
+    "inputSchema": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "db_path"
+      ],
+      "properties": {
+        "db_path": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 4096,
+          "description": "Path to a regular SQLite database file."
+        },
+        "max_tables": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 500,
+          "default": 100,
+          "description": "Maximum number of tables and views to return (1-500)."
+        }
+      }
+    },
+    "outputSchema": {
+      "type": "object",
+      "description": "Tables and views of one SQLite database, ordered by name.",
+      "required": [
+        "db_path",
+        "tables",
+        "count",
+        "truncated",
+        "wal",
+        "stale"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "db_path": {
+          "type": "string",
+          "description": "Validated path of the database that was inspected."
+        },
+        "tables": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": [
+              "name",
+              "type",
+              "columns"
+            ],
+            "additionalProperties": false,
+            "properties": {
+              "name": {
+                "type": "string",
+                "description": "Table or view name."
+              },
+              "type": {
+                "type": "string",
+                "enum": [
+                  "table",
+                  "view"
+                ],
+                "description": "sqlite_master object type."
+              },
+              "columns": {
+                "type": "integer",
+                "minimum": 0,
+                "description": "Number of columns reported by PRAGMA table_info."
+              }
+            }
+          },
+          "description": "Tables and views, ordered by name."
+        },
+        "count": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "Number of entries in tables."
+        },
+        "truncated": {
+          "type": "boolean",
+          "description": "True when a cap stopped the listing."
+        },
+        "wal": {
+          "type": "boolean",
+          "description": "True when the database header declares WAL."
+        },
+        "stale": {
+          "type": "boolean",
+          "description": "True when a pre-existing -wal or -journal sidecar exists and immutable=1 therefore ignores unmerged content."
+        }
+      }
+    },
+    "annotations": {
+      "title": "SQLite schema listing",
+      "readOnlyHint": true,
+      "destructiveHint": false,
+      "idempotentHint": true,
+      "openWorldHint": false
+    }
+  },
+  {
+    "name": "sqlite_table",
+    "title": "SQLite table rows",
+    "description": "Returns rows of one table or view in a local SQLite database with a fixed read-only SELECT and bound row caps. Column names are validated identifiers and quote-doubled; values are converted by column type. Never creates, alters, writes, or locks the database.",
+    "inputSchema": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "db_path",
+        "table"
+      ],
+      "properties": {
+        "db_path": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 4096,
+          "description": "Path to a regular SQLite database file."
+        },
+        "table": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 64,
+          "description": "Table or view name to read."
+        },
+        "limit": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 500,
+          "default": 100,
+          "description": "Maximum number of rows to return (1-500)."
+        },
+        "offset": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 1000000,
+          "default": 0,
+          "description": "Number of rows to skip (0-1000000)."
+        },
+        "order_by": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 64,
+          "description": "Column to order by; must exist in the table."
+        },
+        "descending": {
+          "type": "boolean",
+          "default": false,
+          "description": "Order descending when order_by is supplied."
+        }
+      }
+    },
+    "outputSchema": {
+      "type": "object",
+      "description": "Rows of one SQLite table or view, converted per column type.",
+      "required": [
+        "db_path",
+        "table",
+        "columns",
+        "rows",
+        "row_count",
+        "cells_skipped",
+        "truncated",
+        "wal",
+        "stale"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "db_path": {
+          "type": "string",
+          "description": "Validated path of the database that was inspected."
+        },
+        "table": {
+          "type": "string",
+          "description": "Validated table or view name that was read."
+        },
+        "columns": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "Column names in PRAGMA table_info order; keys of every row."
+        },
+        "rows": {
+          "type": "array",
+          "items": {
+            "type": "object"
+          },
+          "description": "Row objects keyed by column name."
+        },
+        "row_count": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "Number of entries in rows."
+        },
+        "cells_skipped": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "Number of TEXT cells truncated to MAX_CELL_CHARS."
+        },
+        "truncated": {
+          "type": "boolean",
+          "description": "True when the row or output cap stopped the read."
+        },
+        "wal": {
+          "type": "boolean",
+          "description": "True when the database header declares WAL."
+        },
+        "stale": {
+          "type": "boolean",
+          "description": "True when a pre-existing -wal or -journal sidecar exists and immutable=1 therefore ignores unmerged content."
+        }
+      }
+    },
+    "annotations": {
+      "title": "SQLite table rows",
+      "readOnlyHint": true,
+      "destructiveHint": false,
+      "idempotentHint": true,
+      "openWorldHint": false
+    }
+  },
+  {
+    "name": "read_document",
+    "title": "Document text extraction",
+    "description": "Extracts text from a local DOCX, Markdown or PDF document with magic-first format detection, inflation caps and a character cap. Never writes, never fetches, and never renders or executes document content.",
+    "inputSchema": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "path"
+      ],
+      "properties": {
+        "path": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 4096,
+          "description": "Path to a regular .docx, .md, .markdown or .pdf file."
+        },
+        "max_chars": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 262144,
+          "default": 100000,
+          "description": "Maximum characters of text to return (1-262144)."
+        },
+        "max_pages": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 200,
+          "default": 50,
+          "description": "Maximum PDF pages to extract (1-200); ignored for DOCX and Markdown."
+        }
+      }
+    },
+    "outputSchema": {
+      "type": "object",
+      "description": "Extracted text of one DOCX, Markdown or PDF document.",
+      "required": [
+        "path",
+        "format",
+        "chars",
+        "truncated",
+        "pages_total",
+        "pages_extracted",
+        "frontmatter",
+        "text"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "path": {
+          "type": "string",
+          "description": "Validated path of the document that was read."
+        },
+        "format": {
+          "type": "string",
+          "enum": [
+            "docx",
+            "markdown",
+            "pdf"
+          ],
+          "description": "Detected format, from magic bytes first and extension second."
+        },
+        "chars": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "Number of characters actually returned in text."
+        },
+        "truncated": {
+          "type": "boolean",
+          "description": "True when max_chars or max_output_bytes cut the text."
+        },
+        "pages_total": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "description": "PDF page count; null for DOCX and Markdown."
+        },
+        "pages_extracted": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "description": "PDF pages whose text was extracted; null for DOCX and Markdown."
+        },
+        "frontmatter": {
+          "type": [
+            "object",
+            "null"
+          ],
+          "description": "Markdown frontmatter subset; null for every other format."
+        },
+        "text": {
+          "type": "string",
+          "description": "Extracted text after control-character sanitisation."
+        }
+      }
+    },
+    "annotations": {
+      "title": "Document text extraction",
+      "readOnlyHint": true,
+      "destructiveHint": false,
+      "idempotentHint": true,
+      "openWorldHint": false
+    }
+  },
+  {
+    "name": "calculator",
+    "title": "Arithmetic calculator",
+    "description": "Evaluates one arithmetic expression over 34-digit decimals: + - * / // % **, unary signs, pi, e and a fixed 32-name function table. No names, attributes, subscripts, lambdas or comparisons exist, and exponents are bounded.",
+    "inputSchema": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "expression"
+      ],
+      "properties": {
+        "expression": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 256,
+          "description": "Arithmetic expression, e.g. '2 + 3 * 4' or 'sqrt(2)'. At most 256 characters."
+        }
+      }
+    },
+    "outputSchema": {
+      "type": "object",
+      "description": "Exact decimal result of one arithmetic expression.",
+      "required": [
+        "expression",
+        "value",
+        "approximate"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "expression": {
+          "type": "string",
+          "description": "The caller's expression, unchanged."
+        },
+        "value": {
+          "type": "string",
+          "description": "Decimal string of the result. Never a JSON number, so a 34-digit value cannot be rounded by a float parser."
+        },
+        "approximate": {
+          "type": "boolean",
+          "description": "True when a transcendental function or an irrational constant contributed; false for exact arithmetic and exact helpers."
+        }
+      }
+    },
+    "annotations": {
+      "title": "Arithmetic calculator",
+      "readOnlyHint": true,
+      "destructiveHint": false,
+      "idempotentHint": true,
+      "openWorldHint": false
+    }
+  }
+]

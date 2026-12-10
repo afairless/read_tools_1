@@ -1,0 +1,37 @@
+{
+  "catalog": {
+    "schema_version": "1.1.0",
+    "sha256": "67c8a6a76bc16335aabd795b7272da646182e95c9fc2eab75b9a5c294a97c418",
+    "tool_count": 23
+  },
+  "export_cwd": "/",
+  "format_version": 1,
+  "generator": "read_tools.export",
+  "payloads_sha256": "af21f11b11b702520a4bf8c44db3e973bbbc97e16ef469fbf78a8b13de859a88",
+  "providers": {
+    "anthropic": {
+      "declaration_count": 23,
+      "file": "anthropic.json"
+    },
+    "bedrock": {
+      "declaration_count": 23,
+      "file": "bedrock.json"
+    },
+    "gemini": {
+      "declaration_count": 23,
+      "file": "gemini.json"
+    },
+    "mcp": {
+      "declaration_count": 23,
+      "file": "mcp.json"
+    },
+    "openai_chat": {
+      "declaration_count": 23,
+      "file": "openai_chat.json"
+    },
+    "openai_responses": {
+      "declaration_count": 23,
+      "file": "openai_responses.json"
+    }
+  }
+}

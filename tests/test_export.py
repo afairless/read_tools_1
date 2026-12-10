@@ -50,6 +50,7 @@ from __future__ import annotations
 
 import ast
 import copy
+import fnmatch
 import hashlib
 import json
 import os
@@ -93,11 +94,20 @@ from read_tools.export import (
     write_specs,
 )
 from read_tools.projections import PROVIDERS, ProjectionError, project_tools
+from read_tools.projections._schema import iter_private_keys
+from read_tools.validate import VALIDATOR_NAMES
 from tests.test_tools_json import EXPECTED_TOOL_NAMES
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 SRC_ROOT = REPO_ROOT / "src" / "read_tools"
 CATALOG_PATH = REPO_ROOT / "tools" / "tools.json"
+SPECS_ROOT = REPO_ROOT / "specs"
+GITIGNORE_PATH = REPO_ROOT / ".gitignore"
+
+#: The seven committed artifacts: six provider payloads plus the manifest.
+EXPECTED_ARTIFACT_FILES: Final[frozenset[str]] = frozenset(
+    {spec_filename(provider) for provider in PROVIDERS} | {MANIFEST_FILENAME}
+)
 
 #: Namespace packages that must stay free of a dependency on the exporter
 #: (export plan §5.2): dispatch, the pure adapters and the public API.
@@ -996,3 +1006,190 @@ def test_check_specs_reports_any_byte_change(
         "anthropic.json: content differs",
     )
     assert target.read_bytes() == data
+
+
+# ---------------------------------------------------------------------------
+# Artifact gate: the committed files under specs/ (export plan §9.2)
+# ---------------------------------------------------------------------------
+
+
+def leaf_values(value: Any) -> list[Any]:
+    """Return every scalar leaf of a parsed JSON value, at any depth."""
+    found: list[Any] = []
+    stack: list[Any] = [value]
+    while stack:
+        node = stack.pop()
+        if isinstance(node, Mapping):
+            stack.extend(node.values())
+        elif isinstance(node, list):
+            stack.extend(node)
+        else:
+            found.append(node)
+    return found
+
+
+def every_key(value: Any) -> set[str]:
+    """Return every mapping key in a parsed JSON value, at any depth."""
+    found: set[str] = set()
+    stack: list[Any] = [value]
+    while stack:
+        node = stack.pop()
+        if isinstance(node, Mapping):
+            for key, child in node.items():
+                if isinstance(key, str):
+                    found.add(key)
+                stack.append(child)
+        elif isinstance(node, list):
+            stack.extend(node)
+    return found
+
+
+def gitignore_patterns() -> tuple[str, ...]:
+    """Return the active ignore patterns, parsed without a ``git`` child process."""
+    patterns: list[str] = []
+    for raw in GITIGNORE_PATH.read_text(encoding="utf-8").splitlines():
+        line = raw.strip()
+        if not line or line.startswith("#") or line.startswith("!"):
+            continue
+        patterns.append(line.rstrip("/").lstrip("/"))
+    return tuple(patterns)
+
+
+def path_is_ignored(relative: str, patterns: tuple[str, ...]) -> bool:
+    """Return whether ``relative`` matches any ignore pattern (E2 guard)."""
+    path = relative.strip("/")
+    for pattern in patterns:
+        if fnmatch.fnmatch(path, pattern) or fnmatch.fnmatch(Path(path).name, pattern):
+            return True
+        if path.startswith(f"{pattern}/"):
+            return True
+    return False
+
+
+@pytest.fixture(scope="module")
+def committed_texts() -> dict[str, str]:
+    """Every committed artifact as UTF-8 text, keyed by filename."""
+    return {
+        entry.name: entry.read_text(encoding="utf-8")
+        for entry in SPECS_ROOT.iterdir()
+        if entry.is_file()
+    }
+
+
+@pytest.fixture(scope="module")
+def committed_payloads() -> dict[str, Any]:
+    """Every committed provider payload, parsed."""
+    return {
+        provider: json.loads((SPECS_ROOT / spec_filename(provider)).read_text(encoding="utf-8"))
+        for provider in PROVIDERS
+    }
+
+
+@pytest.fixture(scope="module")
+def committed_manifest() -> dict[str, Any]:
+    """The committed manifest, parsed."""
+    return json.loads((SPECS_ROOT / MANIFEST_FILENAME).read_text(encoding="utf-8"))
+
+
+def test_specs_directory_contains_exactly_the_seven_regular_files() -> None:
+    """The directory set is the six provider files plus ``manifest.json`` (AC 2)."""
+    entries = list(SPECS_ROOT.iterdir())
+
+    assert {entry.name for entry in entries} == EXPECTED_ARTIFACT_FILES
+    assert len(entries) == len(EXPECTED_ARTIFACT_FILES)
+    for entry in entries:
+        assert not entry.is_symlink(), entry
+        assert entry.is_file(), entry
+
+
+def test_committed_artifacts_equal_a_fresh_export(committed_texts: dict[str, str]) -> None:
+    """Every byte equals ``render_*(build_*(load_for_export(tools/tools.json)))``."""
+    assert committed_texts == expected_documents()
+
+
+@pytest.mark.parametrize("provider", PROVIDERS)
+def test_committed_payloads_carry_every_declaration_in_catalog_order(
+    provider: str, committed_payloads: dict[str, Any], committed_manifest: dict[str, Any]
+) -> None:
+    """All 23 declarations appear in ``EXPECTED_TOOL_NAMES`` order (AC 7)."""
+    payload = committed_payloads[provider]
+
+    assert len(EXPECTED_TOOL_NAMES) == EXPECTED_TOOL_COUNT == 23
+    assert declaration_names(provider, payload) == list(EXPECTED_TOOL_NAMES)
+    provider_entry = committed_manifest["providers"][provider]
+    assert provider_entry["declaration_count"] == len(EXPECTED_TOOL_NAMES)
+
+
+@pytest.mark.parametrize("provider", PROVIDERS)
+def test_committed_payloads_carry_no_private_key_or_validator_name(
+    provider: str, committed_payloads: dict[str, Any]
+) -> None:
+    """No ``x-`` key at any depth and no value equal to a validator name (AC 6)."""
+    payload = committed_payloads[provider]
+
+    assert iter_private_keys(payload) == frozenset()
+    assert not (set(leaf_values(payload)) & set(VALIDATOR_NAMES))
+
+
+def test_openai_responses_artifact_has_no_strict_key(
+    committed_payloads: dict[str, Any],
+) -> None:
+    """The Responses artifact is the default payload; ``strict`` stays call-time."""
+    assert "strict" not in every_key(committed_payloads["openai_responses"])
+
+
+def test_committed_manifest_pins_the_artifact_contract(
+    committed_manifest: dict[str, Any],
+) -> None:
+    """Every pinned value in the manifest is the one the plan records (AC 8)."""
+    assert set(committed_manifest) == {
+        "catalog",
+        "export_cwd",
+        "format_version",
+        "generator",
+        "payloads_sha256",
+        "providers",
+    }
+
+    catalog = committed_manifest["catalog"]
+    assert set(catalog) == {"schema_version", "sha256", "tool_count"}
+    assert catalog["sha256"] == hashlib.sha256(CATALOG_PATH.read_bytes()).hexdigest()
+    assert catalog["schema_version"] == SUPPORTED_SCHEMA_VERSION
+    assert catalog["tool_count"] == EXPECTED_TOOL_COUNT == 23
+
+    assert committed_manifest["export_cwd"] == EXPORT_CWD == "/"
+    assert committed_manifest["format_version"] == SPEC_FORMAT_VERSION == 1
+    assert committed_manifest["generator"] == GENERATOR
+
+    providers = committed_manifest["providers"]
+    assert set(providers) == set(PROVIDERS)
+    for provider, entry in providers.items():
+        assert set(entry) == {"file", "declaration_count"}
+        assert entry["file"] == spec_filename(provider)
+        assert entry["declaration_count"] == EXPECTED_TOOL_COUNT == 23
+
+
+def test_committed_payloads_digest_matches_the_committed_files(
+    committed_manifest: dict[str, Any],
+) -> None:
+    """``payloads_sha256`` is the SHA-256 of the six files in ``PROVIDERS`` order."""
+    committed = b"".join(
+        (SPECS_ROOT / spec_filename(provider)).read_bytes() for provider in PROVIDERS
+    )
+    digest = hashlib.sha256(committed).hexdigest()
+
+    assert committed_manifest["payloads_sha256"] == digest
+    assert digest == payloads_digest(build_specs(load_for_export(CATALOG_PATH)[0]))
+
+
+def test_specs_directory_is_not_matched_by_gitignore() -> None:
+    """E2: the artifact set stays tracked; an ignore rule cannot hide it."""
+    patterns = gitignore_patterns()
+    assert patterns
+    # Prove the matcher is live before relying on its negative answer.
+    assert path_is_ignored(".coverage", patterns)
+    assert path_is_ignored("build/output", patterns)
+
+    assert not path_is_ignored("specs", patterns)
+    for name in EXPECTED_ARTIFACT_FILES:
+        assert not path_is_ignored(f"specs/{name}", patterns), name

@@ -1,0 +1,808 @@
+[
+  {
+    "toolSpec": {
+      "name": "read_file",
+      "description": "Returns at most limit lines of a UTF-8 text file starting at line offset.",
+      "inputSchema": {
+        "json": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "path"
+          ],
+          "properties": {
+            "path": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 4096,
+              "description": "Absolute or ~-relative path to a regular text file."
+            },
+            "offset": {
+              "type": "integer",
+              "minimum": 1,
+              "default": 1,
+              "description": "1-based first line to return."
+            },
+            "limit": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 2000,
+              "default": 200,
+              "description": "Maximum number of lines."
+            }
+          }
+        }
+      }
+    }
+  },
+  {
+    "toolSpec": {
+      "name": "list_directory",
+      "description": "Lists a directory breadth-first with deterministic ordering.",
+      "inputSchema": {
+        "json": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "path"
+          ],
+          "properties": {
+            "path": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 4096,
+              "description": "Absolute or ~-relative directory path."
+            },
+            "depth": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 8,
+              "default": 1,
+              "description": "Levels of entries to emit, root children = 1."
+            },
+            "include_hidden": {
+              "type": "boolean",
+              "default": false,
+              "description": "Include names beginning with a dot."
+            },
+            "limit": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 1000,
+              "default": 1000,
+              "description": "Maximum number of entries to emit."
+            },
+            "sort": {
+              "type": "string",
+              "enum": [
+                "name",
+                "mtime",
+                "size"
+              ],
+              "default": "name",
+              "description": "Primary entry sort key."
+            },
+            "order": {
+              "type": "string",
+              "enum": [
+                "asc",
+                "desc"
+              ],
+              "default": "asc",
+              "description": "Sort direction."
+            }
+          }
+        }
+      }
+    }
+  },
+  {
+    "toolSpec": {
+      "name": "stat_path",
+      "description": "Returns lstat metadata for a path without following symlinks.",
+      "inputSchema": {
+        "json": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "path"
+          ],
+          "properties": {
+            "path": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 4096,
+              "description": "Absolute or ~-relative path to describe."
+            },
+            "resolve_names": {
+              "type": "boolean",
+              "default": false,
+              "description": "Resolve owner and group names via NSS."
+            }
+          }
+        }
+      }
+    }
+  },
+  {
+    "toolSpec": {
+      "name": "read_structured_config",
+      "description": "Parses a JSON, TOML or INI document and returns it or a subtree.",
+      "inputSchema": {
+        "json": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "path",
+            "format"
+          ],
+          "properties": {
+            "path": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 4096,
+              "description": "Absolute or ~-relative path to a regular config file."
+            },
+            "format": {
+              "type": "string",
+              "enum": [
+                "json",
+                "toml",
+                "ini"
+              ],
+              "description": "Document syntax: json, toml or ini."
+            },
+            "key": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 512,
+              "description": "Optional dotted path to the subtree of interest."
+            }
+          }
+        }
+      }
+    }
+  },
+  {
+    "toolSpec": {
+      "name": "hash_file",
+      "description": "Returns the hex digest of a regular file, plus the number of bytes hashed and a complete flag.",
+      "inputSchema": {
+        "json": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "path"
+          ],
+          "properties": {
+            "path": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 4096,
+              "description": "Absolute or ~-relative path to a regular file."
+            },
+            "algorithm": {
+              "type": "string",
+              "enum": [
+                "sha256",
+                "sha1",
+                "md5"
+              ],
+              "default": "sha256",
+              "description": "Hash algorithm; defaults to sha256."
+            }
+          }
+        }
+      }
+    }
+  },
+  {
+    "toolSpec": {
+      "name": "find_paths",
+      "description": "Finds entries under a root whose basename, relative path and kind match.",
+      "inputSchema": {
+        "json": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "root",
+            "name_pattern"
+          ],
+          "properties": {
+            "root": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 4096,
+              "description": "Absolute or ~-relative directory to search."
+            },
+            "name_pattern": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 256,
+              "description": "Glob matched against each entry's basename."
+            },
+            "path_pattern": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 256,
+              "description": "Optional glob matched against the path relative to root."
+            },
+            "kind": {
+              "type": "string",
+              "enum": [
+                "file",
+                "dir",
+                "symlink",
+                "any"
+              ],
+              "default": "any",
+              "description": "Restrict matches to files, directories or symlinks."
+            },
+            "max_depth": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 8,
+              "default": 8,
+              "description": "Directory recursion depth, root children = 1."
+            },
+            "include_hidden": {
+              "type": "boolean",
+              "default": false,
+              "description": "Include names beginning with a dot."
+            },
+            "limit": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 1000,
+              "default": 1000,
+              "description": "Maximum number of matches to return."
+            }
+          }
+        }
+      }
+    }
+  },
+  {
+    "toolSpec": {
+      "name": "search_text",
+      "description": "Searches regular files under a root for a literal or regex query.",
+      "inputSchema": {
+        "json": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "root",
+            "files_pattern",
+            "query"
+          ],
+          "properties": {
+            "root": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 4096,
+              "description": "Absolute or ~-relative directory to search."
+            },
+            "files_pattern": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 256,
+              "description": "Glob matched against each file's basename."
+            },
+            "query": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 256,
+              "description": "Literal text, or a regular expression when regex is true."
+            },
+            "regex": {
+              "type": "boolean",
+              "default": false,
+              "description": "Treat the query as a regular expression."
+            },
+            "case_sensitive": {
+              "type": "boolean",
+              "default": false,
+              "description": "Match case exactly instead of case-insensitively."
+            },
+            "context_lines": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 5,
+              "default": 0,
+              "description": "Neighbouring lines reported before and after each hit."
+            },
+            "max_matches": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 500,
+              "default": 500,
+              "description": "Maximum number of hits to report."
+            }
+          }
+        }
+      }
+    }
+  },
+  {
+    "toolSpec": {
+      "name": "command_available",
+      "description": "Reports whether a program exists on the sandboxed child PATH.",
+      "inputSchema": {
+        "json": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "name"
+          ],
+          "properties": {
+            "name": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 64,
+              "pattern": "^[A-Za-z0-9._+-]{1,64}$",
+              "description": "Bare program name, without a path or leading dash."
+            }
+          }
+        }
+      }
+    }
+  },
+  {
+    "toolSpec": {
+      "name": "list_env_names",
+      "description": "Lists sorted environment-variable names, never values.",
+      "inputSchema": {
+        "json": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "prefix": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 128,
+              "pattern": "^[A-Za-z_][A-Za-z0-9_]*$",
+              "description": "Optional leading identifier the name must start with."
+            }
+          }
+        }
+      }
+    }
+  },
+  {
+    "toolSpec": {
+      "name": "read_env_var",
+      "description": "Returns one exact environment variable, truncated at 4096 bytes.",
+      "inputSchema": {
+        "json": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "name"
+          ],
+          "properties": {
+            "name": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 128,
+              "pattern": "^[A-Za-z_][A-Za-z0-9_]{0,127}$",
+              "description": "Exact variable name; denied patterns and _FILE are refused."
+            }
+          }
+        }
+      }
+    }
+  },
+  {
+    "toolSpec": {
+      "name": "service_status",
+      "description": "Reports LoadState/ActiveState/SubState/UnitFileState/FragmentPath for a systemd unit. Never starts, stops, enables, or reloads anything.",
+      "inputSchema": {
+        "json": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "unit"
+          ],
+          "properties": {
+            "unit": {
+              "type": "string",
+              "maxLength": 128,
+              "description": "Unit name, e.g. ssh.service. Must not start with '-'."
+            }
+          }
+        }
+      }
+    }
+  },
+  {
+    "toolSpec": {
+      "name": "list_installed_packages",
+      "description": "Lists installed packages using one fixed read-only package-manager command. manager=auto detects the distribution from os-release and never executes a probe.",
+      "inputSchema": {
+        "json": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "manager": {
+              "type": "string",
+              "enum": [
+                "auto",
+                "dpkg",
+                "rpm",
+                "pacman"
+              ],
+              "default": "auto",
+              "description": "Package manager to use. auto reads os-release, then the first allowlisted binary visible on the child PATH."
+            },
+            "limit": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 2000,
+              "default": 2000,
+              "description": "Maximum number of package records to emit."
+            }
+          }
+        }
+      }
+    }
+  },
+  {
+    "toolSpec": {
+      "name": "disk_usage",
+      "description": "Reports byte and inode totals for the filesystem holding path.",
+      "inputSchema": {
+        "json": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "path": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 4096,
+              "default": "/",
+              "description": "Existing path on the filesystem to report; defaults to {cwd}."
+            }
+          }
+        }
+      }
+    }
+  },
+  {
+    "toolSpec": {
+      "name": "memory_usage",
+      "description": "Reports memory and swap totals from /proc/meminfo in bytes.",
+      "inputSchema": {
+        "json": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {}
+        }
+      }
+    }
+  },
+  {
+    "toolSpec": {
+      "name": "load_average",
+      "description": "Reports load averages, uptime and boot time without spawning uptime.",
+      "inputSchema": {
+        "json": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {}
+        }
+      }
+    }
+  },
+  {
+    "toolSpec": {
+      "name": "list_processes",
+      "description": "Reports a sorted snapshot of processes from /proc.",
+      "inputSchema": {
+        "json": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "sort": {
+              "type": "string",
+              "enum": [
+                "cpu",
+                "mem",
+                "pid"
+              ],
+              "default": "pid",
+              "description": "Primary process sort key."
+            },
+            "order": {
+              "type": "string",
+              "enum": [
+                "asc",
+                "desc"
+              ],
+              "default": "asc",
+              "description": "Sort direction."
+            },
+            "limit": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 200,
+              "default": 200,
+              "description": "Maximum number of processes to emit."
+            },
+            "fields": {
+              "type": "array",
+              "minItems": 1,
+              "maxItems": 10,
+              "items": {
+                "type": "string",
+                "enum": [
+                  "pid",
+                  "comm",
+                  "state",
+                  "ppid",
+                  "cpu_seconds",
+                  "rss_bytes",
+                  "vsize_bytes",
+                  "threads",
+                  "user",
+                  "group"
+                ]
+              },
+              "description": "Closed subset of process-record fields to return."
+            },
+            "resolve_names": {
+              "type": "boolean",
+              "default": false,
+              "description": "Resolve user and group names via NSS."
+            }
+          }
+        }
+      }
+    }
+  },
+  {
+    "toolSpec": {
+      "name": "git_log",
+      "description": "Lists recent commits of a local git repository with one fixed read-only git log command. Never stages, commits, checks out, fetches, or runs a hook, pager, or external diff program.",
+      "inputSchema": {
+        "json": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "repo_path"
+          ],
+          "properties": {
+            "repo_path": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 4096,
+              "description": "Repository working tree to inspect. Must not start with '-'."
+            },
+            "revision": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 128,
+              "default": "HEAD",
+              "description": "Revision to start from, e.g. HEAD, HEAD~3, a branch or tag."
+            },
+            "count": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 200,
+              "default": 25,
+              "description": "Maximum number of commits to return (1-200)."
+            }
+          }
+        }
+      }
+    }
+  },
+  {
+    "toolSpec": {
+      "name": "git_diff",
+      "description": "Shows the unified diff of a local git repository worktree or index with one fixed read-only git diff command. Never stages, commits, checks out, or runs a hook, pager, external diff program, or text conversion filter.",
+      "inputSchema": {
+        "json": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "repo_path"
+          ],
+          "properties": {
+            "repo_path": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 4096,
+              "description": "Repository working tree to inspect. Must not start with '-'."
+            },
+            "staged": {
+              "type": "boolean",
+              "default": false,
+              "description": "Compare the staged index against HEAD instead of the worktree against the index."
+            },
+            "path": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 4096,
+              "description": "Repository-relative path to restrict the diff to. Absent means the whole worktree."
+            }
+          }
+        }
+      }
+    }
+  },
+  {
+    "toolSpec": {
+      "name": "git_show",
+      "description": "Shows the contents or commit display of one git object with one fixed read-only git show command. Never stages, commits, checks out, or runs a hook, pager, external diff program, or text conversion filter.",
+      "inputSchema": {
+        "json": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "repo_path",
+            "revision"
+          ],
+          "properties": {
+            "repo_path": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 4096,
+              "description": "Repository working tree to inspect. Must not start with '-'."
+            },
+            "revision": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 128,
+              "description": "Revision to show, e.g. HEAD, HEAD~2, a branch, a tag or a hex object name."
+            }
+          }
+        }
+      }
+    }
+  },
+  {
+    "toolSpec": {
+      "name": "sqlite_schema",
+      "description": "Lists the tables and views of a local SQLite database with fixed read-only statements. Each table's column count comes from PRAGMA table_info. Never creates, alters, writes, or locks the database.",
+      "inputSchema": {
+        "json": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "db_path"
+          ],
+          "properties": {
+            "db_path": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 4096,
+              "description": "Path to a regular SQLite database file."
+            },
+            "max_tables": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 500,
+              "default": 100,
+              "description": "Maximum number of tables and views to return (1-500)."
+            }
+          }
+        }
+      }
+    }
+  },
+  {
+    "toolSpec": {
+      "name": "sqlite_table",
+      "description": "Returns rows of one table or view in a local SQLite database with a fixed read-only SELECT and bound row caps. Column names are validated identifiers and quote-doubled; values are converted by column type. Never creates, alters, writes, or locks the database.",
+      "inputSchema": {
+        "json": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "db_path",
+            "table"
+          ],
+          "properties": {
+            "db_path": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 4096,
+              "description": "Path to a regular SQLite database file."
+            },
+            "table": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 64,
+              "description": "Table or view name to read."
+            },
+            "limit": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 500,
+              "default": 100,
+              "description": "Maximum number of rows to return (1-500)."
+            },
+            "offset": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 1000000,
+              "default": 0,
+              "description": "Number of rows to skip (0-1000000)."
+            },
+            "order_by": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 64,
+              "description": "Column to order by; must exist in the table."
+            },
+            "descending": {
+              "type": "boolean",
+              "default": false,
+              "description": "Order descending when order_by is supplied."
+            }
+          }
+        }
+      }
+    }
+  },
+  {
+    "toolSpec": {
+      "name": "read_document",
+      "description": "Extracts text from a local DOCX, Markdown or PDF document with magic-first format detection, inflation caps and a character cap. Never writes, never fetches, and never renders or executes document content.",
+      "inputSchema": {
+        "json": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "path"
+          ],
+          "properties": {
+            "path": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 4096,
+              "description": "Path to a regular .docx, .md, .markdown or .pdf file."
+            },
+            "max_chars": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 262144,
+              "default": 100000,
+              "description": "Maximum characters of text to return (1-262144)."
+            },
+            "max_pages": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 200,
+              "default": 50,
+              "description": "Maximum PDF pages to extract (1-200); ignored for DOCX and Markdown."
+            }
+          }
+        }
+      }
+    }
+  },
+  {
+    "toolSpec": {
+      "name": "calculator",
+      "description": "Evaluates one arithmetic expression over 34-digit decimals: + - * / // % **, unary signs, pi, e and a fixed 32-name function table. No names, attributes, subscripts, lambdas or comparisons exist, and exponents are bounded.",
+      "inputSchema": {
+        "json": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "expression"
+          ],
+          "properties": {
+            "expression": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 256,
+              "description": "Arithmetic expression, e.g. '2 + 3 * 4' or 'sqrt(2)'. At most 256 characters."
+            }
+          }
+        }
+      }
+    }
+  }
+]
