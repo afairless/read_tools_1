@@ -145,16 +145,53 @@ stays machine-independent. A refusal raises `CatalogError` carrying
 `E_INVALID_CATALOG`; the precise reason and violations are available for the
 audit record and `--explain`.
 
-For an OpenAI-compatible chat-completions request, use the model projection:
-
-```python
-model_tools = catalog.to_openai_tools()
-# [{"type": "function", "function": {...}}, ...]
-```
-
 The executor validates handler output against each tool's declared `returns`
 when `READ_TOOLS_STRICT_RETURNS=1`. The test suite and `scripts/check.sh` set
 that switch; production dispatch does not pay for it.
+
+### Model projections
+
+Canonical `parameters` keeps `x-validator`, because the executor dispatches on
+it. Everything a model sees is built in `src/read_tools/projections/` instead:
+one shared filter strips every `x-*` keyword at every depth and applies the
+provider's allowlist, and each provider module adds only the envelope its API
+documents (plan §2, §7). No projection carries a private keyword.
+
+```python
+from read_tools.catalog import load_catalog
+from read_tools.projections import PROVIDERS, project_tools
+
+catalog = load_catalog("tools/tools.json")
+payload = project_tools(catalog, "anthropic")  # PROVIDERS names all six
+```
+
+| Provider | Entry point | Payload shape | Notable drops |
+| --- | --- | --- | --- |
+| `openai_chat` | `project_tools(catalog, "openai_chat")` | `[{type: "function", function: {name, description, parameters}}]` | every `x-*`, including `x-validator` |
+| `openai_responses` | `project_tools(catalog, "openai_responses")` | `[{type: "function", name, description, parameters}]` (flat) | every `x-*`; no `strict` unless requested |
+| `anthropic` | `project_tools(catalog, "anthropic")` | `[{name, description, input_schema}]` | every `x-*`; names must match `[a-zA-Z0-9_-]{1,64}` |
+| `gemini` | `project_tools(catalog, "gemini")` | `{functionDeclarations: [{name, description, parameters}]}` | every `x-*` and `additionalProperties` |
+| `bedrock` | `project_tools(catalog, "bedrock")` | `[{toolSpec: {name, description, inputSchema: {json: parameters}}}]` | every `x-*` |
+| `mcp` | `project_tools(catalog, "mcp")` | `[{name, title, description, inputSchema, outputSchema, annotations}]` | every `x-*`; `returns` becomes `outputSchema`, `read_only` becomes `readOnlyHint` |
+
+Only Gemini loses a constraint on the model-facing side: its schema object has
+no `additionalProperties` field, so the declaration cannot say "no extra
+arguments". The constraint has not disappeared — the executor's
+`Draft202012Validator` still refuses an unexpected key with `E_INVALID_ARGUMENT`,
+so enforcement moves from generation time to dispatch time (plan §6.2, §13).
+
+`PROVIDERS` is the closed list of six names. `project_tools` and `project_tool`
+refuse an unknown provider with `ProjectionError` and never guess or fall back.
+Gemini's helper returns the bare `functionDeclarations` mapping rather than a
+list, because the outer `{"tools": [...]}` is request-shaped. No transport ships
+with any adapter: these are declaration payloads only, and serving an MCP
+`tools/list` result, speaking JSON-RPC, or calling an HTTP endpoint is the
+host's job (plan §12).
+
+Compatibility: `Catalog.to_openai_tools()` and `Catalog.to_openai_tool()` remain
+as aliases for the chat-completions adapter. Their output is now `x-`-clean, so
+it differs from the pre-fix payload only by removed private keys (plan §5.1,
+§7).
 
 ### Offline example
 

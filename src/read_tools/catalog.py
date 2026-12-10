@@ -1,4 +1,4 @@
-"""Catalog loader: expansion, validation, version policy, model projection.
+"""Catalog loader: expansion, validation, version policy, model projections.
 
 The catalog is a single versioned JSON document (plan section 5.1). This module
 turns it into a :class:`Catalog` a host program can dispatch against, and it is
@@ -28,9 +28,11 @@ Every refusal is a :class:`CatalogError` carrying the fixed
 the document's values; precise locations travel in ``violations`` for the
 audit record and ``cli --explain`` (plan R12).
 
-``to_openai_tools()`` produces the ``[{"type": "function", "function": {...}}]``
-projection, so the catalog drops into a ``tool.py``-style loop unchanged
-(plan section 9, Step 5).
+``to_openai_tools()`` and ``to_openai_tool()`` are compatibility aliases for
+the Chat Completions adapter, so the catalog still drops into a
+``tool.py``-style loop unchanged (plan section 9, Step 5). The six provider
+adapters live in :mod:`read_tools.projections` and share one schema filter
+(model projections plan section 7); every projected payload is ``x-``-clean.
 """
 
 from __future__ import annotations

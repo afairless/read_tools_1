@@ -7,17 +7,25 @@ the parts a reviewer would otherwise have to re-check by hand:
 * each module adapted from OpenJarvis names both its plan section and the
   Apache-2.0 provenance (plan §9);
 * the README declares exactly 23 tools, names every one of them, lists every
-  error code, and documents the three new validators, ``exec.cwd_slot``, the
-  ``pypdf`` dependency and the v1.1 residual risks.
+  error code, documents the three new validators, ``exec.cwd_slot``, the
+  ``pypdf`` dependency and the v1.1 residual risks;
+* the README documents all six model projections, their payload shapes, the
+  Gemini ``additionalProperties`` loss and the remaining executor enforcement,
+  and its projection snippet executes as written (model projections plan §10);
+* every projection module names the plan sections it implements.
 """
 
 from __future__ import annotations
 
 import importlib
 import pkgutil
+import re
+import runpy
 from collections.abc import Iterator
 from pathlib import Path
 from types import ModuleType
+
+import pytest
 
 import read_tools
 from read_tools.catalog import load_catalog
@@ -68,10 +76,60 @@ HANDLER_MAPS = (
     COMPUTE_HANDLERS,
 )
 
+#: The model projection surface the README must carry (model projections plan
+#: §10): six providers, their payload shapes, the Gemini note, the no-transport
+#: disclaimer and the compatibility alias.
+README_MODEL_PROJECTION_TOKENS = (
+    "### Model projections",
+    "`openai_chat`",
+    "`openai_responses`",
+    "`anthropic`",
+    "`gemini`",
+    "`bedrock`",
+    "`mcp`",
+    "`x-validator`",
+    "`additionalProperties`",
+    "`functionDeclarations`",
+    "input_schema",
+    "toolSpec",
+    "inputSchema",
+    "outputSchema",
+    "readOnlyHint",
+    "`PROVIDERS`",
+    "`project_tools`",
+    "`project_tool`",
+    "`ProjectionError`",
+    "`E_INVALID_ARGUMENT`",
+    "No transport ships",
+    "Compatibility: `Catalog.to_openai_tools()`",
+    "`x-`-clean",
+)
+
+#: Every projection module names the plan sections it implements.
+PROJECTION_MODULES = (
+    "read_tools.projections",
+    "read_tools.projections._errors",
+    "read_tools.projections._schema",
+    "read_tools.projections._tables",
+    "read_tools.projections.openai_chat",
+    "read_tools.projections.openai_responses",
+    "read_tools.projections.anthropic",
+    "read_tools.projections.gemini",
+    "read_tools.projections.bedrock",
+    "read_tools.projections.mcp",
+)
+
 
 def readme() -> str:
     """Return the README text, read once per call."""
     return README_PATH.read_text(encoding="utf-8")
+
+
+def model_projection_section() -> str:
+    """Return the body of the README's ``### Model projections`` section."""
+    match = re.search(r"(?ms)^### Model projections\n(?P<body>.*?)(?=^### |^## )", readme())
+    assert match is not None, "README has no Model projections section"
+    return match.group("body")
 
 
 def source_modules() -> Iterator[ModuleType]:
@@ -129,6 +187,17 @@ def test_every_tool_description_is_present_in_the_catalog() -> None:
         assert tool.description.strip(), tool.name
 
 
+def test_every_projection_module_names_its_plan_sections() -> None:
+    """A projection module without a plan reference hides its provenance."""
+    missing = [
+        name
+        for name in PROJECTION_MODULES
+        if "plan v1 §" not in (importlib.import_module(name).__doc__ or "")
+    ]
+
+    assert missing == []
+
+
 # ---------------------------------------------------------------------------
 # README
 # ---------------------------------------------------------------------------
@@ -174,3 +243,31 @@ def test_readme_says_the_bwrap_proof_is_mandatory() -> None:
 
     assert "**mandatory**" in text
     assert "hard failure" in text
+
+
+def test_readme_documents_every_model_projection() -> None:
+    """The section names six providers, their shapes and the documented drops."""
+    text = readme()
+    for token in README_MODEL_PROJECTION_TOKENS:
+        assert token in text, token
+
+
+def test_readme_model_projection_snippet_runs(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """Acceptance 9: the snippet executes from its documented preamble."""
+    snippets = re.findall(r"```python\n(.*?)```", model_projection_section(), re.DOTALL)
+    assert len(snippets) == 1
+    script = tmp_path / "readme_model_projections.py"
+    script.write_text(snippets[0], encoding="utf-8")
+    monkeypatch.chdir(REPO_ROOT)
+
+    namespace = runpy.run_path(str(script))
+
+    providers = namespace["PROVIDERS"]
+    assert isinstance(providers, tuple)
+    assert len(providers) == 6
+    payload = namespace["payload"]
+    assert isinstance(payload, list)
+    assert len(payload) == 23

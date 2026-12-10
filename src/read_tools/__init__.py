@@ -12,7 +12,7 @@ shape it:
 
 The response envelope, sandboxed path policy, §7.2 parameter validators, the
 catalog loader (schema + linter validation, ``{cwd}``/``~`` expansion, and the
-OpenAI projection), the dispatch pipeline with its in-memory audit trail, and
+model projections), the dispatch pipeline with its in-memory audit trail, and
 the sixteen native/argv handlers of the shipped catalog are implemented; the
 public API is re-exported here so host programs import from one place:
 
