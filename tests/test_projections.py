@@ -45,6 +45,8 @@ from read_tools.projections import (
     PROVIDERS,
     ProjectionError,
     _tables,
+    anthropic,
+    anthropic_tools,
     openai_chat,
     openai_chat_tools,
     openai_responses,
@@ -730,7 +732,7 @@ def _payload_values(value: Any) -> list[Any]:
 
 def test_providers_lists_only_the_adapters_that_exist() -> None:
     """``PROVIDERS`` grows with the adapters and never runs ahead of them (D5)."""
-    assert PROVIDERS == ("openai_chat", "openai_responses")
+    assert PROVIDERS == ("openai_chat", "openai_responses", "anthropic")
     assert set(PROVIDERS) <= set(EXPECTED_PROVIDERS)
 
 
@@ -1136,3 +1138,124 @@ def test_openai_responses_strict_walks_a_list_form_items_schema() -> None:
         openai_responses.to_tool(tool, strict=True)
 
     assert refused.value.reason == "strict-optional-property: $.pair[].beta"
+
+
+# ---------------------------------------------------------------------------
+# anthropic adapter (plan §5.3, §9.2)
+# ---------------------------------------------------------------------------
+
+#: Names Anthropic's ``^[a-zA-Z0-9_-]{1,64}$`` rule must refuse (§5.3): one
+#: illegal character, and one legal character repeated past the length limit.
+EXPECTED_INVALID_ANTHROPIC_NAMES: Final[tuple[str, ...]] = (
+    "read-file!",
+    "a" * 65,
+)
+
+
+def test_anthropic_projection_is_the_tool_use_envelope(shipped_catalog: Catalog) -> None:
+    """Exactly ``{name, description, input_schema}`` -- never ``parameters`` (§5.3)."""
+    tool = shipped_catalog.tool("read_file")
+    assert tool is not None
+
+    entry = anthropic.to_tool(tool)
+
+    assert set(entry) == {"name", "description", "input_schema"}
+    assert "parameters" not in entry
+    assert entry["name"] == tool.name
+    assert entry["description"] == tool.description
+    assert entry["input_schema"] == public_schema(
+        tool.parameters, ALLOWLIST["anthropic"], DROPS["anthropic"]
+    )
+
+
+def test_anthropic_tools_projects_one_payload_per_tool(shipped_catalog: Catalog) -> None:
+    """One element per tool, in catalog order, identical to the alias (§4)."""
+    payload = anthropic_tools(shipped_catalog)
+
+    assert len(payload) == len(shipped_catalog.tools)
+    assert [entry["name"] for entry in payload] == list(shipped_catalog.tool_names)
+    assert payload == anthropic.tools(shipped_catalog)
+    assert anthropic_tools is anthropic.tools
+
+
+def test_anthropic_projection_carries_no_private_key(shipped_catalog: Catalog) -> None:
+    """No ``x-*`` survives at any depth, for every shipped tool (P1, §1.2)."""
+    for entry in anthropic_tools(shipped_catalog):
+        parsed = json.loads(json.dumps(entry))
+        assert iter_private_keys(parsed) == frozenset()
+        assert "x-validator" not in json.dumps(parsed)
+
+
+def test_anthropic_projection_keeps_additional_properties_false(
+    shipped_catalog: Catalog,
+) -> None:
+    """Anthropic accepts JSON Schema, so the closed-object constraint survives (§5.3)."""
+    tool = shipped_catalog.tool("read_file")
+    assert tool is not None
+    assert tool.parameters["additionalProperties"] is False
+
+    entry = anthropic.to_tool(tool)
+
+    assert entry["input_schema"]["additionalProperties"] is False
+
+
+def test_anthropic_projection_never_carries_a_validator_name(
+    shipped_catalog: Catalog,
+) -> None:
+    """No payload value equals a validator name, structurally not by substring (D14)."""
+    validator_names = set(VALIDATOR_NAMES)
+    for entry in anthropic_tools(shipped_catalog):
+        assert not (set(_payload_values(entry)) & validator_names)
+
+
+@pytest.mark.parametrize("name", EXPECTED_INVALID_ANTHROPIC_NAMES)
+def test_anthropic_projection_refuses_a_name_it_cannot_express(name: str) -> None:
+    """A bad name is refused with context, never renamed (§5.3, D11)."""
+    tool = CatalogTool(
+        name=name,
+        category="test",
+        description="Synthetic tool.",
+        parameters={"type": "object", "additionalProperties": False},
+    )
+
+    with pytest.raises(ProjectionError) as refused:
+        anthropic.to_tool(tool)
+
+    assert refused.value.provider == "anthropic"
+    assert refused.value.tool_name == name
+    assert refused.value.reason == "name-shape"
+
+
+def test_anthropic_projection_accepts_every_shipped_name(shipped_catalog: Catalog) -> None:
+    """All 23 shipped names satisfy the Anthropic name rule (§5.3, A3)."""
+    projected = {entry["name"] for entry in anthropic_tools(shipped_catalog)}
+
+    assert projected == set(shipped_catalog.tool_names)
+
+
+def test_anthropic_projection_re_raises_filter_refusal_with_context() -> None:
+    """A context-free filter refusal gains both identifiers and echoes no value (§3.2)."""
+    tool = _strict_tool({"type": "object", "format": "uuid"})
+
+    with pytest.raises(ProjectionError) as refused:
+        anthropic.to_tool(tool)
+
+    assert refused.value.provider == "anthropic"
+    assert refused.value.tool_name == "synthetic"
+    assert refused.value.reason == "keyword-not-canonical: format"
+    assert "uuid" not in str(refused.value)
+
+
+def test_anthropic_projection_cannot_reach_the_catalog(shipped_catalog: Catalog) -> None:
+    """Mutating the payload leaves both the tool and a fresh projection intact (P3)."""
+    tool = shipped_catalog.tool("read_file")
+    assert tool is not None
+    expected = tool.parameters["properties"]["path"]["maxLength"]
+
+    payload = anthropic.to_tool(tool)
+    payload["input_schema"]["properties"]["path"]["maxLength"] = 1
+
+    assert tool.parameters["properties"]["path"]["maxLength"] == expected
+    assert tool.parameters["properties"]["path"]["x-validator"] == "sandboxed-path"
+    fresh = anthropic.to_tool(tool)
+    assert fresh["input_schema"]["properties"]["path"]["maxLength"] == expected
