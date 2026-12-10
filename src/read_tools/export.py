@@ -13,16 +13,30 @@ tools/tools.json  →  load_for_export  →  Catalog + raw bytes
                   →  build_manifest  →  render_manifest
 ```
 
-This file carries the ingestion and transformation layers of the exporter: the
-anchored load, the payload builders and every rendering rule. The writer and
-the drift checker arrive with a later step of the implementation plan. The
-transformation layer is pure: :func:`build_spec` is a thin call to
+This file carries every layer of the exporter: the anchored load, the payload
+builders and rendering rules, the committed-tree writer and the drift checker.
+The transformation layer is pure: :func:`build_spec` is a thin call to
 ``projections.project_tools``, :func:`build_specs` walks ``PROVIDERS``, and the
 renderers apply the byte contract (export plan §4) -- payloads keep the
 adapter's key order (``sort_keys=False``) and carry exactly one trailing
 newline, while the manifest is the only document rendered with
-``sort_keys=True``. :func:`payloads_digest` is fed by the same renders a writer
-will emit, so the digest cannot describe a set different from the files (E13).
+``sort_keys=True``. :func:`payloads_digest` is fed by the same renders the
+writer emits, so the digest cannot describe a set different from the files
+(E13).
+
+The output layer (:func:`write_specs`, :func:`check_specs`) is where this module
+touches the filesystem, and only when explicitly invoked (E4, E5):
+
+* :func:`write_specs` builds every requested payload and the full manifest in
+  memory *before* the first write, so a ``CatalogError`` or ``ProjectionError``
+  leaves the output tree exactly as it was (E8). It creates an absent output
+  directory but refuses a symlink, a non-directory or a non-regular target with
+  ``NotADirectoryError``, and writes one file per provider plus -- for a full
+  export only -- ``manifest.json`` (E15).
+* :func:`check_specs` compares bytes instead of writing (E9, E10): it returns
+  ordered ``"<file>: missing"``, ``"<file>: content differs"`` and
+  ``"<entry>: unexpected"`` findings, uses one global expected set whatever
+  ``--provider`` says (E14), and never creates the output directory.
 
 The load is defined here — not in the CLI — because two rules must hold for
 every call and cannot be the caller's responsibility (export plan §2-§5):
@@ -75,11 +89,13 @@ __all__ = [
     "build_manifest",
     "build_spec",
     "build_specs",
+    "check_specs",
     "load_for_export",
     "payloads_digest",
     "render_manifest",
     "render_payload",
     "spec_filename",
+    "write_specs",
 ]
 
 #: Manifest ``format_version`` for this artifact layout (export plan §3, E16).
@@ -297,3 +313,159 @@ def build_manifest(
             for provider in PROVIDERS
         },
     }
+
+
+def _selected_providers(provider: str) -> tuple[str, ...]:
+    """Return the providers one write or check covers.
+
+    :data:`ALL_PROVIDERS` selects every name in ``PROVIDERS`` (the signed-off
+    D5 order); anything else is passed through as a single name so an unknown
+    provider is refused by :func:`build_spec` (the dispatcher owns that
+    refusal), never silently ignored.
+    """
+    if provider == ALL_PROVIDERS:
+        return PROVIDERS
+    return (provider,)
+
+
+def _require_safe_directory(out: Path) -> None:
+    """Refuse an output directory that would be followed or written through.
+
+    Tested in this order: ``is_symlink`` before ``exists`` so a dangling link
+    is caught too, then a non-directory. An absent path is safe: the writer
+    creates it (export plan §5.2, §7).
+    """
+    if out.is_symlink():
+        raise NotADirectoryError(f"refusing symlink output directory: {out}")
+    if out.exists() and not out.is_dir():
+        raise NotADirectoryError(f"refusing non-directory output path: {out}")
+
+
+def _require_safe_target(target: Path) -> None:
+    """Refuse a target that is a symlink or not a regular file.
+
+    ``is_symlink`` is tested before ``exists`` (a dangling link exists as a
+    link, not as a path), and a target that exists but is a FIFO or directory
+    is refused rather than written through (export plan §5.2, §7).
+    """
+    if target.is_symlink():
+        raise NotADirectoryError(f"refusing symlink export target: {target}")
+    if target.exists() and not target.is_file():
+        raise NotADirectoryError(f"refusing non-regular export target: {target}")
+
+
+def write_specs(
+    out: Path,
+    *,
+    catalog_path: Path,
+    provider: str = ALL_PROVIDERS,
+    loader: Callable[..., Catalog] = load_catalog,
+) -> tuple[Path, ...]:
+    """Write the committed provider specs (and manifest) into ``out``.
+
+    The all-or-nothing writer (export plan §5.2, §5.3, E8): load and hash the
+    catalog, build every requested payload, render every document and -- for a
+    full export -- build and render the manifest, all in memory, before the
+    first byte is written. A ``CatalogError`` or ``ProjectionError`` therefore
+    leaves ``out`` exactly as it was.
+
+    An absent ``out`` is created (parents included). A symlink, an existing
+    non-directory, or a target that is a symlink or not a regular file is
+    refused with ``NotADirectoryError`` before anything is written, so an
+    unsafe entry anywhere in the set cannot leave a partial tree behind.
+
+    Files are written in ``PROVIDERS`` order, followed by ``manifest.json``
+    only when ``provider == ALL_PROVIDERS``. A partial ``--provider`` write is
+    a debugging convenience and never touches the manifest, because a
+    one-entry manifest would misrepresent the set (E15).
+
+    Returns:
+        The paths written, in write order (providers, then the manifest).
+    """
+    catalog, raw = load_for_export(catalog_path, loader=loader)
+    selected = _selected_providers(provider)
+    payloads = {name: build_spec(catalog, name) for name in selected}
+    documents: dict[str, str] = {
+        spec_filename(name): render_payload(payloads[name]) for name in selected
+    }
+    if provider == ALL_PROVIDERS:
+        manifest = build_manifest(
+            catalog,
+            catalog_sha256=hashlib.sha256(raw).hexdigest(),
+            payloads_sha256=payloads_digest(payloads),
+        )
+        documents[MANIFEST_FILENAME] = render_manifest(manifest)
+
+    # Every payload and the manifest are in memory; only the filesystem checks
+    # and the writes remain, and all checks precede the first write.
+    _require_safe_directory(out)
+    targets = {name: out / name for name in documents}
+    for target in targets.values():
+        _require_safe_target(target)
+    if not out.exists():
+        out.mkdir(parents=True, exist_ok=True)
+
+    written: list[Path] = []
+    for name, text in documents.items():
+        target = targets[name]
+        target.write_text(text, encoding="utf-8", newline="\n")
+        written.append(target)
+    return tuple(written)
+
+
+def check_specs(
+    out: Path,
+    *,
+    catalog_path: Path,
+    provider: str = ALL_PROVIDERS,
+    loader: Callable[..., Catalog] = load_catalog,
+) -> tuple[str, ...]:
+    """Return the drift findings for ``out``; an empty tuple means fresh.
+
+    A comparison mode, not a repair mode (E10): nothing is written and ``out``
+    is never created. The expected content is rebuilt exactly as
+    :func:`write_specs` would render it -- same load, same builders, same byte
+    contract -- and compared as bytes, so a semantically neutral edit is still
+    drift (E9).
+
+    Findings are short, ordered strings: ``"<file>: missing"`` and
+    ``"<file>: content differs"`` for the files selected by ``provider`` (and
+    ``manifest.json`` on a full check), plus ``"<entry>: unexpected"`` for any
+    entry outside the one global expected set ``{<p>.json for p in PROVIDERS}``
+    plus ``manifest.json``, whatever ``--provider`` says (E14). Ordering is by
+    filename, so stderr is stable.
+
+    Returns:
+        The findings, sorted by filename; empty when the tree is fresh.
+    """
+    catalog, raw = load_for_export(catalog_path, loader=loader)
+    selected = _selected_providers(provider)
+    payloads = {name: build_spec(catalog, name) for name in selected}
+    expected: dict[str, str] = {
+        spec_filename(name): render_payload(payloads[name]) for name in selected
+    }
+    if provider == ALL_PROVIDERS:
+        manifest = build_manifest(
+            catalog,
+            catalog_sha256=hashlib.sha256(raw).hexdigest(),
+            payloads_sha256=payloads_digest(payloads),
+        )
+        expected[MANIFEST_FILENAME] = render_manifest(manifest)
+
+    findings: list[str] = []
+    for name, text in expected.items():
+        target = out / name
+        if not target.is_file():
+            findings.append(f"{name}: missing")
+        elif target.read_bytes() != text.encode("utf-8"):
+            findings.append(f"{name}: content differs")
+
+    global_expected = {spec_filename(name) for name in PROVIDERS} | {MANIFEST_FILENAME}
+    if out.is_dir():
+        findings.extend(
+            f"{entry.name}: unexpected"
+            for entry in out.iterdir()
+            if entry.name not in global_expected
+        )
+    findings.sort()
+    return tuple(findings)

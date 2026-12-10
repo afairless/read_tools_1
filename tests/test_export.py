@@ -28,6 +28,17 @@ These tests pin the load contract at its seams:
   manifest, and exactly one trailing newline;
 * ``payloads_digest`` is the SHA-256 of the six renders in ``PROVIDERS`` order,
   independent of mapping insertion order and extra keys;
+* ``write_specs`` builds every payload and the full manifest in memory before
+  the first write, creates an absent output directory, writes providers then
+  the manifest (only on a full export), and refuses a symlink, a non-directory
+  or a non-regular target with ``NotADirectoryError`` without leaving a partial
+  tree (E8, E15);
+* ``check_specs`` compares bytes and never writes: a fresh tree has no
+  findings, a missing or edited file is a finding, ``unexpected`` is measured
+  against one global expected set whatever ``--provider`` says, and a partial
+  check compares only the selected file (E9, E10, E14);
+* writing twice into one directory is idempotent and writing into two
+  directories is byte-identical;
 * ``export`` is not imported by ``projections/``, ``native/``, ``argv/`` or
   ``__init__.py``, so the "nothing is written" guarantee stays dispatch-scoped.
 
@@ -41,12 +52,13 @@ import ast
 import copy
 import hashlib
 import json
+import os
 from collections.abc import Mapping
 from pathlib import Path
 from typing import Any, Final
 
 import pytest
-from hypothesis import given, settings
+from hypothesis import assume, given, settings
 from hypothesis import strategies as st
 
 import read_tools
@@ -72,11 +84,13 @@ from read_tools.export import (
     build_manifest,
     build_spec,
     build_specs,
+    check_specs,
     load_for_export,
     payloads_digest,
     render_manifest,
     render_payload,
     spec_filename,
+    write_specs,
 )
 from read_tools.projections import PROVIDERS, ProjectionError, project_tools
 from tests.test_tools_json import EXPECTED_TOOL_NAMES
@@ -148,11 +162,13 @@ def test_constants_pin_the_artifact_contract() -> None:
         "build_manifest",
         "build_spec",
         "build_specs",
+        "check_specs",
         "load_for_export",
         "payloads_digest",
         "render_manifest",
         "render_payload",
         "spec_filename",
+        "write_specs",
     }
 
 
@@ -640,3 +656,343 @@ def test_declaration_count_handles_both_payload_shapes() -> None:
     """The one private helper reads Gemini's mapping and the five lists."""
     assert export._declaration_count([1, 2, 3]) == 3
     assert export._declaration_count({"functionDeclarations": [{}, {}]}) == 2
+
+
+# ---------------------------------------------------------------------------
+# write_specs: the committed-tree writer (export plan §5.2, §5.3, E8, E15)
+# ---------------------------------------------------------------------------
+
+
+def tree_bytes(root: Path) -> dict[str, bytes]:
+    """Return ``{name: bytes}`` for every regular entry in ``root``."""
+    return {entry.name: entry.read_bytes() for entry in sorted(root.iterdir()) if entry.is_file()}
+
+
+def expected_documents() -> dict[str, str]:
+    """Return the seven documents a full export must produce, as text."""
+    catalog, raw = load_for_export(CATALOG_PATH)
+    payloads = build_specs(catalog)
+    documents = {
+        spec_filename(provider): render_payload(payloads[provider]) for provider in PROVIDERS
+    }
+    manifest = build_manifest(
+        catalog,
+        catalog_sha256=hashlib.sha256(raw).hexdigest(),
+        payloads_sha256=payloads_digest(payloads),
+    )
+    documents[MANIFEST_FILENAME] = render_manifest(manifest)
+    return documents
+
+
+def test_write_specs_writes_every_provider_then_the_manifest(tmp_path: Path) -> None:
+    """A full export writes the six payloads in ``PROVIDERS`` order, then the manifest."""
+    out = tmp_path / "specs"
+
+    written = write_specs(out, catalog_path=CATALOG_PATH)
+
+    assert [path.name for path in written] == [
+        *(f"{provider}.json" for provider in PROVIDERS),
+        MANIFEST_FILENAME,
+    ]
+    assert all(path.parent == out for path in written)
+    assert all(path.is_file() for path in written)
+    assert tree_bytes(out) == {
+        name: text.encode("utf-8") for name, text in expected_documents().items()
+    }
+
+
+def test_write_specs_is_idempotent(tmp_path: Path) -> None:
+    """Rewriting a correct directory changes no byte (export plan §4)."""
+    out = tmp_path / "specs"
+    first = write_specs(out, catalog_path=CATALOG_PATH)
+    before = tree_bytes(out)
+
+    second = write_specs(out, catalog_path=CATALOG_PATH)
+
+    assert [path.name for path in second] == [path.name for path in first]
+    assert tree_bytes(out) == before
+
+
+def test_write_specs_is_deterministic_across_directories(tmp_path: Path) -> None:
+    """Two runs, two directories, two machine paths: byte-identical artifacts."""
+    first = tmp_path / "first"
+    second = tmp_path / "nested" / "second"
+
+    write_specs(first, catalog_path=CATALOG_PATH)
+    write_specs(second, catalog_path=CATALOG_PATH)
+
+    assert tree_bytes(first) == tree_bytes(second)
+
+
+def test_write_specs_partial_provider_writes_one_file_and_no_manifest(tmp_path: Path) -> None:
+    """E15: a ``--provider`` write is one payload and never touches the manifest."""
+    out = tmp_path / "specs"
+
+    written = write_specs(out, catalog_path=CATALOG_PATH, provider="gemini")
+
+    assert [path.name for path in written] == ["gemini.json"]
+    assert set(tree_bytes(out)) == {"gemini.json"}
+    assert (out / "gemini.json").read_text(encoding="utf-8") == (
+        expected_documents()["gemini.json"]
+    )
+
+
+def test_write_specs_refuses_an_unknown_provider_without_writing(tmp_path: Path) -> None:
+    """The dispatcher's refusal reaches the caller before any filesystem step."""
+    out = tmp_path / "specs"
+
+    with pytest.raises(ProjectionError):
+        write_specs(out, catalog_path=CATALOG_PATH, provider="bogus")
+
+    assert not out.exists()
+
+
+def crafted_catalog(tmp_path: Path) -> Path:
+    """Write a catalog with one tool name Anthropic cannot carry (valid to the linter)."""
+    document = json.loads(CATALOG_PATH.read_bytes())
+    for tool in document["tools"]:
+        if tool["name"] == "read_file":
+            tool["name"] = "read-file!"
+    path = tmp_path / "crafted-catalog.json"
+    path.write_text(json.dumps(document), encoding="utf-8")
+    return path
+
+
+def test_write_specs_builds_everything_before_writing_anything(tmp_path: Path) -> None:
+    """E8: a ``ProjectionError`` leaves an absent output directory absent."""
+    out = tmp_path / "specs"
+    crafted = crafted_catalog(tmp_path)
+    assert "read-file!" in load_for_export(crafted)[0].tool_names
+
+    with pytest.raises(ProjectionError) as refused:
+        write_specs(out, catalog_path=crafted)
+
+    assert refused.value.reason == "name-shape"
+    assert refused.value.tool_name == "read-file!"
+    assert not out.exists()
+
+
+def test_write_specs_leaves_a_populated_directory_unchanged_on_refusal(tmp_path: Path) -> None:
+    """E8: no partial artifact and no half-updated manifest after a refusal."""
+    out = tmp_path / "specs"
+    out.mkdir()
+    sentinel = out / "notes.txt"
+    sentinel.write_text("keep me", encoding="utf-8")
+    crafted = crafted_catalog(tmp_path)
+
+    with pytest.raises(ProjectionError):
+        write_specs(out, catalog_path=crafted)
+
+    assert sentinel.read_text(encoding="utf-8") == "keep me"
+    assert set(tree_bytes(out)) == {"notes.txt"}
+
+
+def test_write_specs_refuses_a_non_directory_out(tmp_path: Path) -> None:
+    """An existing regular file where the directory belongs is refused."""
+    out = tmp_path / "specs"
+    out.write_text("not a directory", encoding="utf-8")
+
+    with pytest.raises(NotADirectoryError):
+        write_specs(out, catalog_path=CATALOG_PATH)
+
+    assert out.read_text(encoding="utf-8") == "not a directory"
+
+
+def test_write_specs_refuses_a_symlinked_out(tmp_path: Path) -> None:
+    """A symlinked output directory is refused, not followed."""
+    real = tmp_path / "real"
+    real.mkdir()
+    out = tmp_path / "specs"
+    out.symlink_to(real, target_is_directory=True)
+
+    with pytest.raises(NotADirectoryError):
+        write_specs(out, catalog_path=CATALOG_PATH)
+
+    assert out.is_symlink()
+    assert list(real.iterdir()) == []
+
+
+def test_write_specs_refuses_a_dangling_symlinked_out(tmp_path: Path) -> None:
+    """``is_symlink`` precedes ``exists``, so a dangling link is caught too."""
+    out = tmp_path / "specs"
+    out.symlink_to(tmp_path / "absent", target_is_directory=True)
+
+    with pytest.raises(NotADirectoryError):
+        write_specs(out, catalog_path=CATALOG_PATH)
+
+    assert out.is_symlink()
+
+
+@pytest.mark.parametrize("kind", ["symlink", "dangling", "directory", "fifo"])
+def test_write_specs_refuses_an_unsafe_target_without_writing_anything(
+    kind: str, tmp_path: Path
+) -> None:
+    """An unsafe target anywhere in the set is caught before the first write."""
+    out = tmp_path / "specs"
+    out.mkdir()
+    target = out / "anthropic.json"
+    if kind == "symlink":
+        elsewhere = tmp_path / "elsewhere.json"
+        elsewhere.write_text("{}", encoding="utf-8")
+        target.symlink_to(elsewhere)
+    elif kind == "dangling":
+        target.symlink_to(tmp_path / "absent.json")
+    elif kind == "directory":
+        target.mkdir()
+    else:
+        os.mkfifo(target)
+
+    with pytest.raises(NotADirectoryError):
+        write_specs(out, catalog_path=CATALOG_PATH)
+
+    assert [entry.name for entry in out.iterdir()] == ["anthropic.json"]
+    assert target.is_symlink() or not target.is_file()
+
+
+# ---------------------------------------------------------------------------
+# check_specs: the drift comparison (export plan §7, E9, E10, E14)
+# ---------------------------------------------------------------------------
+
+
+@pytest.fixture()
+def fresh_tree(tmp_path: Path) -> Path:
+    """A full, freshly written artifact directory."""
+    out = tmp_path / "specs"
+    write_specs(out, catalog_path=CATALOG_PATH)
+    return out
+
+
+def test_check_specs_reports_no_drift_on_a_fresh_tree(fresh_tree: Path) -> None:
+    """An empty tuple means fresh."""
+    assert check_specs(fresh_tree, catalog_path=CATALOG_PATH) == ()
+
+
+def test_check_specs_reports_a_missing_file(fresh_tree: Path) -> None:
+    """A deleted payload is ``missing``, not ``content differs``."""
+    (fresh_tree / "anthropic.json").unlink()
+
+    assert check_specs(fresh_tree, catalog_path=CATALOG_PATH) == ("anthropic.json: missing",)
+
+
+def test_check_specs_reports_a_differing_payload(fresh_tree: Path) -> None:
+    """A one-byte edit is drift, even when the parsed JSON stays valid."""
+    target = fresh_tree / "gemini.json"
+    target.write_bytes(target.read_bytes() + b" ")
+
+    assert check_specs(fresh_tree, catalog_path=CATALOG_PATH) == ("gemini.json: content differs",)
+
+
+def test_check_specs_reports_a_differing_manifest(fresh_tree: Path) -> None:
+    """A full check also compares the manifest (E14)."""
+    target = fresh_tree / MANIFEST_FILENAME
+    target.write_bytes(target.read_bytes() + b"\n")
+
+    assert check_specs(fresh_tree, catalog_path=CATALOG_PATH) == (
+        f"{MANIFEST_FILENAME}: content differs",
+    )
+
+
+@pytest.mark.parametrize("name", ["openai.json", "notes.txt"])
+def test_check_specs_reports_an_unexpected_file(fresh_tree: Path, name: str) -> None:
+    """Any entry outside the one global expected set is ``unexpected`` (E14)."""
+    (fresh_tree / name).write_text("stray", encoding="utf-8")
+
+    assert check_specs(fresh_tree, catalog_path=CATALOG_PATH) == (f"{name}: unexpected",)
+
+
+def test_check_specs_reports_an_unexpected_subdirectory(fresh_tree: Path) -> None:
+    """A directory entry is unexpected too; the comparison does not recurse."""
+    (fresh_tree / "archive").mkdir()
+
+    assert check_specs(fresh_tree, catalog_path=CATALOG_PATH) == ("archive: unexpected",)
+
+
+def test_check_specs_orders_findings_by_filename(fresh_tree: Path) -> None:
+    """Findings are sorted by filename, so stderr is stable across runs."""
+    (fresh_tree / "anthropic.json").unlink()
+    (fresh_tree / "gemini.json").write_bytes(b"tampered")
+    (fresh_tree / "notes.txt").write_text("stray", encoding="utf-8")
+    (fresh_tree / "archive").mkdir()
+
+    assert check_specs(fresh_tree, catalog_path=CATALOG_PATH) == (
+        "anthropic.json: missing",
+        "archive: unexpected",
+        "gemini.json: content differs",
+        "notes.txt: unexpected",
+    )
+
+
+def test_check_specs_never_writes(fresh_tree: Path) -> None:
+    """A comparison mode is not a repair mode (E10)."""
+    (fresh_tree / "notes.txt").write_text("stray", encoding="utf-8")
+    before = tree_bytes(fresh_tree)
+    names_before = sorted(entry.name for entry in fresh_tree.iterdir())
+
+    check_specs(fresh_tree, catalog_path=CATALOG_PATH)
+    check_specs(fresh_tree, catalog_path=CATALOG_PATH, provider="gemini")
+
+    assert tree_bytes(fresh_tree) == before
+    assert sorted(entry.name for entry in fresh_tree.iterdir()) == names_before
+
+
+def test_check_specs_does_not_create_a_missing_directory(tmp_path: Path) -> None:
+    """A check against an absent directory reports missing and creates nothing."""
+    out = tmp_path / "specs"
+
+    findings = check_specs(out, catalog_path=CATALOG_PATH)
+
+    assert findings == tuple(
+        sorted([f"{provider}.json: missing" for provider in PROVIDERS] + ["manifest.json: missing"])
+    )
+    assert not out.exists()
+
+
+def test_check_specs_partial_provider_compares_only_that_file(fresh_tree: Path) -> None:
+    """E14: a partial check names no other file and no unexpected entry."""
+    assert check_specs(fresh_tree, catalog_path=CATALOG_PATH, provider="gemini") == ()
+
+    (fresh_tree / "anthropic.json").write_bytes(b"tampered")
+    assert check_specs(fresh_tree, catalog_path=CATALOG_PATH, provider="gemini") == ()
+
+    (fresh_tree / "gemini.json").write_bytes(b"tampered")
+    assert check_specs(fresh_tree, catalog_path=CATALOG_PATH, provider="gemini") == (
+        "gemini.json: content differs",
+    )
+
+
+def test_check_specs_partial_provider_still_reports_unexpected_entries(fresh_tree: Path) -> None:
+    """``unexpected`` always uses the global expected set (E14)."""
+    (fresh_tree / "notes.txt").write_text("stray", encoding="utf-8")
+
+    assert check_specs(fresh_tree, catalog_path=CATALOG_PATH, provider="gemini") == (
+        "notes.txt: unexpected",
+    )
+
+
+def test_check_specs_refuses_an_unknown_provider_without_writing(tmp_path: Path) -> None:
+    """The dispatcher's refusal reaches the checker; nothing is created."""
+    out = tmp_path / "specs"
+
+    with pytest.raises(ProjectionError):
+        check_specs(out, catalog_path=CATALOG_PATH, provider="bogus")
+
+    assert not out.exists()
+
+
+@given(data=st.binary(max_size=64))
+@settings(max_examples=15, deadline=None)
+def test_check_specs_reports_any_byte_change(
+    data: bytes, tmp_path_factory: pytest.TempPathFactory
+) -> None:
+    """Property: any byte string other than the expected render is exactly one finding."""
+    out = tmp_path_factory.mktemp("specs")
+    write_specs(out, catalog_path=CATALOG_PATH)
+    target = out / "anthropic.json"
+    expected_bytes = target.read_bytes()
+    assume(data != expected_bytes)
+    target.write_bytes(data)
+
+    assert check_specs(out, catalog_path=CATALOG_PATH, provider="anthropic") == (
+        "anthropic.json: content differs",
+    )
+    assert target.read_bytes() == data
