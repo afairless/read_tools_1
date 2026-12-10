@@ -1,8 +1,7 @@
-"""Tests for ``src/read_tools/export.py`` -- the ingestion half (export plan v1 §2-§5).
+"""Tests for ``src/read_tools/export.py`` -- the load, build and render layers.
 
-The exporter's load is the one door the catalog comes through for a build
-step, so it must be impossible to forget either half of the pin (export plan
-E6):
+The load is the one door the catalog comes through for a build step, so it must
+be impossible to forget either half of the pin (export plan E6):
 
 * ``policy.allowed_roots`` is anchored at the catalog's own resolved directory
   before the load, because the linter refuses ``/`` as an allowed root
@@ -21,6 +20,14 @@ These tests pin the load contract at its seams:
   through its seam;
 * the shipped catalog loads through the anchored path and is refused when the
   anchor is skipped;
+* the builders are the adapter's payload, never a re-derivation: one payload,
+  every payload in ``PROVIDERS`` order, and a manifest whose fields and
+  declaration counts match the plan's table;
+* the renderers pin the byte contract exactly -- ``indent=2``, literal
+  non-ASCII, adapter key order for payloads, ``sort_keys=True`` for the
+  manifest, and exactly one trailing newline;
+* ``payloads_digest`` is the SHA-256 of the six renders in ``PROVIDERS`` order,
+  independent of mapping insertion order and extra keys;
 * ``export`` is not imported by ``projections/``, ``native/``, ``argv/`` or
   ``__init__.py``, so the "nothing is written" guarantee stays dispatch-scoped.
 
@@ -32,6 +39,7 @@ from __future__ import annotations
 
 import ast
 import copy
+import hashlib
 import json
 from collections.abc import Mapping
 from pathlib import Path
@@ -49,6 +57,7 @@ from read_tools.catalog import (
     REASON_PARSE,
     REASON_READ,
     REASON_STRUCTURE,
+    SUPPORTED_SCHEMA_VERSION,
     Catalog,
     CatalogError,
     load_catalog,
@@ -60,8 +69,16 @@ from read_tools.export import (
     MANIFEST_FILENAME,
     SPEC_FORMAT_VERSION,
     anchor_policy_roots,
+    build_manifest,
+    build_spec,
+    build_specs,
     load_for_export,
+    payloads_digest,
+    render_manifest,
+    render_payload,
+    spec_filename,
 )
+from read_tools.projections import PROVIDERS, ProjectionError, project_tools
 from tests.test_tools_json import EXPECTED_TOOL_NAMES
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -128,7 +145,14 @@ def test_constants_pin_the_artifact_contract() -> None:
         "MANIFEST_FILENAME",
         "SPEC_FORMAT_VERSION",
         "anchor_policy_roots",
+        "build_manifest",
+        "build_spec",
+        "build_specs",
         "load_for_export",
+        "payloads_digest",
+        "render_manifest",
+        "render_payload",
+        "spec_filename",
     }
 
 
@@ -350,3 +374,269 @@ def test_the_package_does_not_re_export_the_exporter() -> None:
     """E5: a host never inherits a filesystem-writing function by accident."""
     assert "export" not in read_tools.__all__
     assert "load_for_export" not in read_tools.__all__
+
+
+# ---------------------------------------------------------------------------
+# Builders: filenames, one payload, every payload in PROVIDERS order
+# ---------------------------------------------------------------------------
+
+
+@pytest.fixture(scope="module")
+def shipped_catalog() -> Catalog:
+    """The shipped catalog, loaded exactly as every export loads it."""
+    catalog, _ = load_for_export(CATALOG_PATH)
+    return catalog
+
+
+def declaration_names(provider: str, payload: Any) -> list[str]:
+    """Return a payload's tool names in adapter order, whatever the nesting."""
+    items = payload["functionDeclarations"] if provider == "gemini" else payload
+    if provider == "openai_chat":
+        return [item["function"]["name"] for item in items]
+    if provider == "bedrock":
+        return [item["toolSpec"]["name"] for item in items]
+    return [item["name"] for item in items]
+
+
+def test_spec_filename_is_the_provider_plus_json() -> None:
+    """Filenames are derived from the provider name, one per ``PROVIDERS``."""
+    assert [spec_filename(provider) for provider in PROVIDERS] == [
+        f"{provider}.json" for provider in PROVIDERS
+    ]
+    assert MANIFEST_FILENAME not in {spec_filename(provider) for provider in PROVIDERS}
+
+
+def test_build_spec_is_the_adapter_payload(shipped_catalog: Catalog) -> None:
+    """Each spec is exactly ``project_tools`` -- never a re-derivation (§5.2)."""
+    for provider in PROVIDERS:
+        payload = build_spec(shipped_catalog, provider)
+        assert payload == project_tools(shipped_catalog, provider)
+        assert declaration_names(provider, payload) == list(EXPECTED_TOOL_NAMES)
+
+
+@pytest.mark.parametrize("provider", ["", "openai", "OpenAI_Chat", "manifest", ALL_PROVIDERS])
+def test_build_spec_refuses_an_unknown_provider(provider: str, shipped_catalog: Catalog) -> None:
+    """The dispatcher owns the refusal; the exporter adds no fallback."""
+    with pytest.raises(ProjectionError) as caught:
+        build_spec(shipped_catalog, provider)
+    assert caught.value.reason.startswith("unknown-provider")
+    assert caught.value.provider == provider
+
+
+@given(provider=st.sampled_from(PROVIDERS))
+def test_build_spec_accepts_every_known_provider(provider: str, shipped_catalog: Catalog) -> None:
+    """Property: every name in ``PROVIDERS`` builds without a refusal."""
+    assert build_spec(shipped_catalog, provider) == project_tools(shipped_catalog, provider)
+
+
+def test_build_specs_returns_every_provider_in_order(shipped_catalog: Catalog) -> None:
+    """The dict order is the signed-off D5 order, and every payload is present."""
+    specs = build_specs(shipped_catalog)
+    assert list(specs) == list(PROVIDERS)
+    assert set(specs) == set(PROVIDERS)
+    for provider in PROVIDERS:
+        assert specs[provider] == build_spec(shipped_catalog, provider)
+
+
+def test_build_specs_does_not_mutate_the_catalog(shipped_catalog: Catalog) -> None:
+    """Building twice yields the same payloads and leaves the catalog alone."""
+    before = shipped_catalog.document
+    assert build_specs(shipped_catalog) == build_specs(shipped_catalog)
+    assert shipped_catalog.document == before
+
+
+# ---------------------------------------------------------------------------
+# Rendering: the byte contract (export plan §4)
+# ---------------------------------------------------------------------------
+
+
+def test_render_payload_pins_the_byte_contract(shipped_catalog: Catalog) -> None:
+    """``indent=2``, literal non-ASCII, adapter key order, one trailing newline."""
+    for provider in PROVIDERS:
+        payload = build_spec(shipped_catalog, provider)
+        text = render_payload(payload)
+        assert text == json.dumps(payload, indent=2, ensure_ascii=False, sort_keys=False) + "\n"
+        assert text.endswith("\n")
+        assert not text.endswith("\n\n")
+        assert json.loads(text) == payload
+
+
+def test_render_payload_preserves_key_order() -> None:
+    """Keys keep insertion order, which is the adapter's contract (v1 D10)."""
+    text = render_payload({"z": 1, "a": 2, "m": 3})
+    assert text.index('"z"') < text.index('"a"') < text.index('"m"')
+    assert json.loads(render_payload({"z": 1, "a": 2})) == {"a": 2, "z": 1}
+
+
+def test_render_payload_writes_non_ascii_literally() -> None:
+    """``ensure_ascii=False``: a description is not escaped into ASCII."""
+    text = render_payload({"description": "café — 漢字"})
+    assert "café — 漢字" in text
+    assert "\\u" not in text
+
+
+@given(payload=JSON_VALUES)
+@settings(max_examples=50, deadline=None)
+def test_render_payload_round_trips_any_json_value(payload: Any) -> None:
+    """Property: every rendered payload parses back to the same value."""
+    text = render_payload(payload)
+    assert json.loads(text) == payload
+    assert text.endswith("\n")
+    assert not text.endswith("\n\n")
+
+
+@given(payload=JSON_VALUES)
+@settings(max_examples=50, deadline=None)
+def test_render_payload_is_deterministic(payload: Any) -> None:
+    """Property: the same payload renders byte-identically every time."""
+    assert render_payload(payload) == render_payload(copy.deepcopy(payload))
+
+
+def test_render_manifest_pins_the_byte_contract() -> None:
+    """The manifest is the only document with ``sort_keys=True``."""
+    manifest = {"z": 1, "a": {"n": None}, "m": [1, 2]}
+    text = render_manifest(manifest)
+    assert text == json.dumps(manifest, indent=2, ensure_ascii=False, sort_keys=True) + "\n"
+    assert text.index('"a"') < text.index('"m"') < text.index('"z"')
+    assert text.endswith("\n")
+    assert not text.endswith("\n\n")
+    assert json.loads(text) == manifest
+
+
+@given(document=JSON_DOCUMENTS)
+@settings(max_examples=50, deadline=None)
+def test_render_manifest_ignores_insertion_order(document: dict[str, Any]) -> None:
+    """Property: two spellings of the same mapping render identically."""
+    reversed_document = dict(reversed(list(document.items())))
+    assert render_manifest(document) == render_manifest(reversed_document)
+
+
+# ---------------------------------------------------------------------------
+# payloads_digest (export plan §3, E13)
+# ---------------------------------------------------------------------------
+
+
+def test_payloads_digest_is_a_sha256_of_the_rendered_payloads(
+    shipped_catalog: Catalog,
+) -> None:
+    """The digest is exactly the six renders concatenated in ``PROVIDERS`` order."""
+    payloads = build_specs(shipped_catalog)
+    expected = hashlib.sha256(
+        "".join(render_payload(payloads[provider]) for provider in PROVIDERS).encode("utf-8")
+    ).hexdigest()
+    digest = payloads_digest(payloads)
+    assert digest == expected
+    assert len(digest) == 64
+    assert digest == digest.lower()
+    assert set(digest) <= set("0123456789abcdef")
+
+
+def test_payloads_digest_reads_only_the_six_providers(shipped_catalog: Catalog) -> None:
+    """Mapping insertion order and extra keys cannot move the digest."""
+    payloads = build_specs(shipped_catalog)
+    shuffled: dict[str, Any] = {provider: payloads[provider] for provider in reversed(PROVIDERS)}
+    shuffled["unexpected.json"] = {"ignored": True}
+    assert payloads_digest(shuffled) == payloads_digest(payloads)
+
+
+def test_payloads_digest_changes_with_one_payload(shipped_catalog: Catalog) -> None:
+    """A single drifted payload moves the digest -- that is why it exists."""
+    payloads = build_specs(shipped_catalog)
+    mutated = {**payloads, "gemini": {"functionDeclarations": []}}
+    assert payloads_digest(mutated) != payloads_digest(payloads)
+
+
+def test_payloads_digest_requires_every_provider() -> None:
+    """A partial set is a programming error, not a digest of fewer files."""
+    with pytest.raises(KeyError):
+        payloads_digest({})
+
+
+@given(payloads=st.dictionaries(st.sampled_from(PROVIDERS), JSON_VALUES, min_size=len(PROVIDERS)))
+@settings(max_examples=25, deadline=None)
+def test_payloads_digest_is_lowercase_hex(payloads: dict[str, Any]) -> None:
+    """Property: any six-payload mapping digests to 64 lowercase hex digits."""
+    digest = payloads_digest(payloads)
+    assert len(digest) == 64
+    assert set(digest) <= set("0123456789abcdef")
+
+
+@given(payload=JSON_VALUES)
+@settings(max_examples=25, deadline=None)
+def test_payloads_digest_ignores_mapping_insertion_order(payload: Any) -> None:
+    """Property: insertion order is irrelevant; ``PROVIDERS`` order is used."""
+    ordered = {provider: payload for provider in PROVIDERS}
+    reversed_mapping = {provider: payload for provider in reversed(PROVIDERS)}
+    assert payloads_digest(ordered) == payloads_digest(reversed_mapping)
+
+
+# ---------------------------------------------------------------------------
+# build_manifest (export plan §3)
+# ---------------------------------------------------------------------------
+
+
+def test_build_manifest_records_the_contract(shipped_catalog: Catalog) -> None:
+    """Every field, and only those fields, as the plan's table spells them."""
+    catalog_sha256 = hashlib.sha256(CATALOG_PATH.read_bytes()).hexdigest()
+    payloads = build_specs(shipped_catalog)
+    digest = payloads_digest(payloads)
+    manifest = build_manifest(
+        shipped_catalog, catalog_sha256=catalog_sha256, payloads_sha256=digest
+    )
+
+    assert set(manifest) == {
+        "catalog",
+        "export_cwd",
+        "format_version",
+        "generator",
+        "payloads_sha256",
+        "providers",
+    }
+    assert set(manifest["catalog"]) == {"schema_version", "sha256", "tool_count"}
+    assert manifest["catalog"]["sha256"] == catalog_sha256
+    assert manifest["catalog"]["schema_version"] == SUPPORTED_SCHEMA_VERSION
+    assert manifest["catalog"]["tool_count"] == EXPECTED_TOOL_COUNT
+    assert manifest["catalog"]["tool_count"] == len(shipped_catalog.tools)
+    assert manifest["export_cwd"] == EXPORT_CWD == "/"
+    assert manifest["format_version"] == SPEC_FORMAT_VERSION == 1
+    assert manifest["generator"] == GENERATOR
+    assert manifest["payloads_sha256"] == digest
+
+    providers = manifest["providers"]
+    assert list(providers) == list(PROVIDERS)
+    assert set(providers) == set(PROVIDERS)
+    for provider, entry in providers.items():
+        assert set(entry) == {"file", "declaration_count"}
+        assert entry["file"] == spec_filename(provider) == f"{provider}.json"
+        assert entry["declaration_count"] == EXPECTED_TOOL_COUNT
+    assert providers["gemini"]["declaration_count"] == len(
+        payloads["gemini"]["functionDeclarations"]
+    )
+
+
+def test_build_manifest_is_a_pure_build(shipped_catalog: Catalog) -> None:
+    """Building the manifest twice is equal and does not mutate the catalog."""
+    before = shipped_catalog.document
+    digest = "0" * 64
+    first = build_manifest(shipped_catalog, catalog_sha256=digest, payloads_sha256=digest)
+    second = build_manifest(shipped_catalog, catalog_sha256=digest, payloads_sha256=digest)
+    assert first == second
+    assert shipped_catalog.document == before
+    assert first["catalog"]["sha256"] == digest
+    assert first["payloads_sha256"] == digest
+
+
+def test_rendered_manifest_round_trips(shipped_catalog: Catalog) -> None:
+    """The manifest renders to valid JSON with exactly one trailing newline."""
+    digest = hashlib.sha256(b"catalog").hexdigest()
+    manifest = build_manifest(shipped_catalog, catalog_sha256=digest, payloads_sha256=digest)
+    text = render_manifest(manifest)
+    assert json.loads(text) == manifest
+    assert text.endswith("\n")
+    assert not text.endswith("\n\n")
+
+
+def test_declaration_count_handles_both_payload_shapes() -> None:
+    """The one private helper reads Gemini's mapping and the five lists."""
+    assert export._declaration_count([1, 2, 3]) == 3
+    assert export._declaration_count({"functionDeclarations": [{}, {}]}) == 2
