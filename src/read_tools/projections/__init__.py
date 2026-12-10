@@ -31,6 +31,7 @@ from read_tools.projections._tables import (
     DROPS,
 )
 from read_tools.projections.anthropic import tools as anthropic_tools
+from read_tools.projections.bedrock import tools as bedrock_tools
 from read_tools.projections.gemini import tools as gemini_tools
 from read_tools.projections.openai_chat import tools as openai_chat_tools
 from read_tools.projections.openai_responses import tools as openai_responses_tools
@@ -43,6 +44,7 @@ PROVIDERS: Final[tuple[str, ...]] = (
     "openai_responses",
     "anthropic",
     "gemini",
+    "bedrock",
 )
 
 __all__ = [
@@ -54,6 +56,7 @@ __all__ = [
     "PROVIDERS",
     "ProjectionError",
     "anthropic_tools",
+    "bedrock_tools",
     "gemini_tools",
     "openai_chat_tools",
     "openai_responses_tools",

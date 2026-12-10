@@ -47,6 +47,8 @@ from read_tools.projections import (
     _tables,
     anthropic,
     anthropic_tools,
+    bedrock,
+    bedrock_tools,
     gemini,
     gemini_tools,
     openai_chat,
@@ -734,7 +736,7 @@ def _payload_values(value: Any) -> list[Any]:
 
 def test_providers_lists_only_the_adapters_that_exist() -> None:
     """``PROVIDERS`` grows with the adapters and never runs ahead of them (D5)."""
-    assert PROVIDERS == ("openai_chat", "openai_responses", "anthropic", "gemini")
+    assert PROVIDERS == ("openai_chat", "openai_responses", "anthropic", "gemini", "bedrock")
     assert set(PROVIDERS) <= set(EXPECTED_PROVIDERS)
 
 
@@ -1573,3 +1575,140 @@ def test_gemini_copies_a_non_schema_property_value_verbatim() -> None:
 
     assert parameters["properties"]["odd"] == ["not", "a", "schema"]
     assert parameters["type"] == "OBJECT"
+
+
+# ---------------------------------------------------------------------------
+# bedrock adapter (plan §5.5, §9.2)
+# ---------------------------------------------------------------------------
+
+#: Names Bedrock's ``[a-zA-Z0-9_-]{1,64}`` rule must refuse (§5.5): one illegal
+#: character, and one legal character repeated past the length limit.
+EXPECTED_INVALID_BEDROCK_NAMES: Final[tuple[str, ...]] = (
+    "read-file!",
+    "a" * 65,
+)
+
+
+def test_bedrock_projection_is_the_tool_spec_envelope(shipped_catalog: Catalog) -> None:
+    """Exactly ``{toolSpec: {name, description, inputSchema: {json}}}`` (§5.5)."""
+    tool = shipped_catalog.tool("read_file")
+    assert tool is not None
+
+    entry = bedrock.to_tool(tool)
+
+    assert set(entry) == {"toolSpec"}
+    spec = entry["toolSpec"]
+    assert set(spec) == {"name", "description", "inputSchema"}
+    assert set(spec["inputSchema"]) == {"json"}
+    assert spec["name"] == tool.name
+    assert spec["description"] == tool.description
+    assert spec["inputSchema"]["json"] == public_schema(
+        tool.parameters, ALLOWLIST["bedrock"], DROPS["bedrock"]
+    )
+
+
+def test_bedrock_input_schema_json_is_a_mapping_not_a_string(
+    shipped_catalog: Catalog,
+) -> None:
+    """The ``json`` member is the parsed document, not a serialised string (§5.5)."""
+    tool = shipped_catalog.tool("read_file")
+    assert tool is not None
+
+    schema = bedrock.to_tool(tool)["toolSpec"]["inputSchema"]["json"]
+
+    assert isinstance(schema, dict)
+    assert not isinstance(schema, str)
+    assert schema["type"] == "object"
+
+
+def test_bedrock_tools_projects_one_payload_per_tool(shipped_catalog: Catalog) -> None:
+    """One element per tool, in catalog order, identical to the alias (§4)."""
+    payload = bedrock_tools(shipped_catalog)
+
+    assert len(payload) == len(shipped_catalog.tools)
+    assert [entry["toolSpec"]["name"] for entry in payload] == list(shipped_catalog.tool_names)
+    assert payload == bedrock.tools(shipped_catalog)
+    assert bedrock_tools is bedrock.tools
+
+
+def test_bedrock_projection_carries_no_private_key(shipped_catalog: Catalog) -> None:
+    """No ``x-*`` survives at any depth, for every shipped tool (P1, §1.2)."""
+    for entry in bedrock_tools(shipped_catalog):
+        parsed = json.loads(json.dumps(entry))
+        assert iter_private_keys(parsed) == frozenset()
+        assert "x-validator" not in json.dumps(parsed)
+
+
+def test_bedrock_projection_keeps_additional_properties_false(
+    shipped_catalog: Catalog,
+) -> None:
+    """Bedrock accepts JSON Schema, so the closed-object constraint survives (§5.5)."""
+    tool = shipped_catalog.tool("read_file")
+    assert tool is not None
+    assert tool.parameters["additionalProperties"] is False
+
+    schema = bedrock.to_tool(tool)["toolSpec"]["inputSchema"]["json"]
+
+    assert schema["additionalProperties"] is False
+
+
+def test_bedrock_projection_never_carries_a_validator_name(
+    shipped_catalog: Catalog,
+) -> None:
+    """No payload value equals a validator name, structurally not by substring (D14)."""
+    validator_names = set(VALIDATOR_NAMES)
+    for entry in bedrock_tools(shipped_catalog):
+        assert not (set(_payload_values(entry)) & validator_names)
+
+
+@pytest.mark.parametrize("name", EXPECTED_INVALID_BEDROCK_NAMES)
+def test_bedrock_projection_refuses_a_name_it_cannot_express(name: str) -> None:
+    """A bad name is refused with context, never renamed (§5.5, D11)."""
+    tool = CatalogTool(
+        name=name,
+        category="test",
+        description="Synthetic tool.",
+        parameters={"type": "object", "additionalProperties": False},
+    )
+
+    with pytest.raises(ProjectionError) as refused:
+        bedrock.to_tool(tool)
+
+    assert refused.value.provider == "bedrock"
+    assert refused.value.tool_name == name
+    assert refused.value.reason == "name-shape"
+
+
+def test_bedrock_projection_accepts_every_shipped_name(shipped_catalog: Catalog) -> None:
+    """All 23 shipped names satisfy the Bedrock name rule (§5.5, A3)."""
+    projected = {entry["toolSpec"]["name"] for entry in bedrock_tools(shipped_catalog)}
+
+    assert projected == set(shipped_catalog.tool_names)
+
+
+def test_bedrock_projection_re_raises_filter_refusal_with_context() -> None:
+    """A context-free filter refusal gains both identifiers and echoes no value (§3.2)."""
+    tool = _strict_tool({"type": "object", "format": "uuid"})
+
+    with pytest.raises(ProjectionError) as refused:
+        bedrock.to_tool(tool)
+
+    assert refused.value.provider == "bedrock"
+    assert refused.value.tool_name == "synthetic"
+    assert refused.value.reason == "keyword-not-canonical: format"
+    assert "uuid" not in str(refused.value)
+
+
+def test_bedrock_projection_cannot_reach_the_catalog(shipped_catalog: Catalog) -> None:
+    """Mutating the payload leaves the tool and a fresh projection intact (P3)."""
+    tool = shipped_catalog.tool("read_file")
+    assert tool is not None
+    expected = tool.parameters["properties"]["path"]["maxLength"]
+
+    payload = bedrock.to_tool(tool)
+    payload["toolSpec"]["inputSchema"]["json"]["properties"]["path"]["maxLength"] = 1
+
+    assert tool.parameters["properties"]["path"]["maxLength"] == expected
+    assert tool.parameters["properties"]["path"]["x-validator"] == "sandboxed-path"
+    fresh = bedrock.to_tool(tool)
+    assert fresh["toolSpec"]["inputSchema"]["json"]["properties"]["path"]["maxLength"] == expected
