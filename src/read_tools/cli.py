@@ -24,13 +24,27 @@ Examples::
     read-tools --explain call read_file '{"path": "/etc/shadow"}'
     read-tools call disk_usage '{}' --catalog ./tools/tools.json
 
-Exit status: ``0`` for a successful envelope, ``1`` for a tool or argument
-failure, ``2`` for a catalog load failure or an argparse usage error.
+The second subcommand is the build step of the provider spec export (export
+plan §6)::
+
+    read-tools export [--provider PROVIDER] [--out DIR] [--check]
+
+``export`` writes the six provider payloads and the manifest, or compares them
+with ``--check`` without writing (E10). It pins ``cwd="/"`` and anchors the
+policy roots inside :mod:`read_tools.export`, so it deliberately does not take
+the ``catalog_loader`` seam the ``call`` path uses. Its report belongs on
+stderr, because a build command must leave stdout empty (export plan §6.1).
+
+Exit status: ``0`` for a successful envelope or a fresh ``--check``, ``1`` for
+a tool or argument failure, ``2`` for a catalog load failure, a projection
+refusal, an output-path refusal or an argparse usage error, and ``3`` for
+``export --check`` drift.
 """
 
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 import sys
@@ -64,6 +78,7 @@ from read_tools.executor import (
     Executor,
     HandlerResult,
 )
+from read_tools.export import ALL_PROVIDERS, check_specs, write_specs
 from read_tools.native.compute import HANDLERS as COMPUTE_HANDLERS
 from read_tools.native.config import HANDLERS as CONFIG_HANDLERS
 from read_tools.native.db import HANDLERS as DB_HANDLERS
@@ -72,6 +87,7 @@ from read_tools.native.env import HANDLERS as ENV_HANDLERS
 from read_tools.native.files import HANDLERS as FILES_HANDLERS
 from read_tools.native.metrics import HANDLERS as METRICS_HANDLERS
 from read_tools.native.search import HANDLERS as SEARCH_HANDLERS
+from read_tools.projections import PROVIDERS, ProjectionError
 from read_tools.registry import HandlerRegistry
 
 __all__ = [
@@ -80,6 +96,7 @@ __all__ = [
     "DEFAULT_CATALOG_PATH",
     "EXIT_CATALOG_ERROR",
     "EXIT_OK",
+    "EXIT_SPEC_DRIFT",
     "EXIT_TOOL_ERROR",
     "CatalogCommandRunner",
     "build_command_runner",
@@ -104,6 +121,10 @@ DEFAULT_CATALOG_PATH: Final = Path(__file__).resolve().parents[2] / "tools" / "t
 EXIT_OK: Final = 0
 EXIT_TOOL_ERROR: Final = 1
 EXIT_CATALOG_ERROR: Final = 2
+
+#: ``export --check`` found a missing or differing artifact (export plan §6.1).
+#: Export-only: ``call`` never returns it.
+EXIT_SPEC_DRIFT: Final = 3
 
 
 class CatalogCommandRunner:
@@ -234,8 +255,8 @@ def catalog_path_from_env(
 def build_parser() -> argparse.ArgumentParser:
     """Build the ``read-tools`` argument parser.
 
-    ``--catalog`` and ``--explain`` are accepted before or after the ``call``
-    subcommand. The subparser uses ``argparse.SUPPRESS`` so an absent
+    ``--catalog`` and ``--explain`` are accepted before or after either
+    subcommand. Each subparser uses ``argparse.SUPPRESS`` so an absent
     subcommand option cannot overwrite a value already parsed at the top level.
     """
     parser = argparse.ArgumentParser(
@@ -259,6 +280,16 @@ def build_parser() -> argparse.ArgumentParser:
         metavar="JSON",
         help="JSON object of tool arguments (default: {})",
     )
+
+    export = subparsers.add_parser(
+        "export",
+        help="write the committed provider specs, or check them",
+        description=(
+            "Write the six provider spec payloads and the manifest, or compare them with --check."
+        ),
+    )
+    _add_common_options(export, suppress=True)
+    _add_export_options(export)
     return parser
 
 
@@ -276,6 +307,37 @@ def _add_common_options(parser: argparse.ArgumentParser, *, suppress: bool) -> N
         action="store_true",
         default=default,
         help="print the audit explanation on stderr",
+    )
+
+
+def _add_export_options(parser: argparse.ArgumentParser) -> None:
+    """Add the options only the ``export`` subcommand accepts.
+
+    The provider choices are ``all`` plus ``projections.PROVIDERS``: argparse
+    owns the unknown-provider refusal, so it is a usage error (exit ``2``) with
+    the legal names listed rather than a projection refusal (export plan §7).
+    """
+    parser.add_argument(
+        "--provider",
+        default=ALL_PROVIDERS,
+        choices=(ALL_PROVIDERS, *PROVIDERS),
+        metavar="PROVIDER",
+        help=(
+            "provider to export, or 'all' for the six payloads and the manifest "
+            f"(default: {ALL_PROVIDERS}; choices: {', '.join((ALL_PROVIDERS, *PROVIDERS))})"
+        ),
+    )
+    parser.add_argument(
+        "--out",
+        default="specs",
+        metavar="DIR",
+        help="output directory, resolved against the process directory (default: specs)",
+    )
+    parser.add_argument(
+        "--check",
+        action="store_true",
+        default=False,
+        help="compare the output directory instead of writing it",
     )
 
 
@@ -297,6 +359,8 @@ def main(
     output = stdout if stdout is not None else _stdout()
     diagnostics = stderr if stderr is not None else _stderr()
     environment = environ if environ is not None else _environ()
+    if args.command == "export":
+        return _run_export(args, environ=environment, stderr=diagnostics)
     return _run_call(
         args,
         environ=environment,
@@ -357,6 +421,140 @@ def _run_call(
         if records:
             _explain_audit(records[-1], stderr)
     return EXIT_OK if envelope.ok else EXIT_TOOL_ERROR
+
+
+def _run_export(
+    args: argparse.Namespace,
+    *,
+    environ: Mapping[str, str],
+    stderr: TextIO,
+) -> int:
+    """Execute the parsed ``export`` command and return its exit status.
+
+    Stdout is never written: an artifact build's report belongs on stderr, and
+    nothing a build prints should be parsed as an envelope (export plan §6.1).
+
+    The exception map is total and explicit (export plan §7). A ``CatalogError``
+    and an ``OSError`` name the reason and the path; a ``ProjectionError`` names
+    the provider and tool, degrading to ``projection: <reason>`` for the
+    context-free refusal. Every refusal exits ``2`` and touches no file, because
+    the writer builds the whole set in memory first (E8). A ``--check`` with
+    findings exits ``3`` instead (E10).
+    """
+    catalog_path = catalog_path_from_env(args.catalog, environ)
+    out = Path(args.out).expanduser()
+    provider = str(args.provider)
+    explain = bool(args.explain)
+    check = bool(args.check)
+
+    written: tuple[Path, ...] = ()
+    findings: tuple[str, ...] = ()
+    try:
+        if check:
+            findings = check_specs(out, catalog_path=catalog_path, provider=provider)
+        else:
+            written = write_specs(out, catalog_path=catalog_path, provider=provider)
+    except CatalogError as exc:
+        stderr.write(f"export: {exc.reason} at {exc.path}\n")
+        if explain:
+            _explain_export_catalog_error(exc, stderr)
+        return EXIT_CATALOG_ERROR
+    except ProjectionError as exc:
+        stderr.write(f"export: {_projection_refusal(exc)}\n")
+        return EXIT_CATALOG_ERROR
+    except OSError as exc:
+        stderr.write(f"export: {_output_refusal(exc)}\n")
+        return EXIT_CATALOG_ERROR
+
+    if explain:
+        _explain_export(
+            catalog_path=catalog_path,
+            out=out,
+            provider=provider,
+            written=written,
+            findings=findings,
+            stream=stderr,
+        )
+    else:
+        _write_drift(findings, stderr)
+    if check and findings:
+        return EXIT_SPEC_DRIFT
+    return EXIT_OK
+
+
+def _projection_refusal(exc: ProjectionError) -> str:
+    """Compose ``<provider>/<tool>: <reason>`` from the error fields only.
+
+    ``str(exc)`` is never used: it reads ``projection refused (...)`` and is a
+    log sentence, not a report line. A context-free refusal (no provider) has no
+    declaration to name, so it degrades to ``projection: <reason>``.
+    """
+    if exc.provider is None:
+        return f"projection: {exc.reason}"
+    tool = exc.tool_name if exc.tool_name is not None else "-"
+    return f"{exc.provider}/{tool}: {exc.reason}"
+
+
+def _output_refusal(exc: OSError) -> str:
+    """Compose ``<reason> at <path>`` for a filesystem refusal.
+
+    A Python ``OSError`` carries ``strerror`` and ``filename``. The writer's own
+    refusals (symlink, non-directory, non-regular target) are raised as
+    ``NotADirectoryError`` with the full sentence and no attributes, so the
+    message already names the path and is used as the reason.
+    """
+    reason = exc.strerror if exc.strerror is not None else str(exc)
+    if exc.filename is None:
+        return reason
+    return f"{reason} at {exc.filename}"
+
+
+def _explain_export_catalog_error(exc: CatalogError, stream: TextIO) -> None:
+    """Write the catalog detail and violations under an export refusal."""
+    if exc.detail is not None:
+        stream.write(f"  detail: {exc.detail}\n")
+    for violation in exc.violations:
+        stream.write(f"  {violation.code} {violation.path}: {violation.message}\n")
+
+
+def _explain_export(
+    *,
+    catalog_path: Path,
+    out: Path,
+    provider: str,
+    written: Sequence[Path],
+    findings: Sequence[str],
+    stream: TextIO,
+) -> None:
+    """Write the ``--explain`` summary for a completed export on stderr.
+
+    The resolved catalog path, its digest, the output directory and either the
+    files written or one line per drift finding (export plan §6). The digest is
+    read here rather than returned by the writer, which reports paths only; an
+    unreadable catalog (impossible after a successful load) prints ``unknown``
+    instead of failing a completed export.
+    """
+    stream.write(f"export: catalog {catalog_path} (sha256 {_catalog_digest(catalog_path)})\n")
+    stream.write(f"export: out {out} (provider {provider})\n")
+    for path in written:
+        stream.write(f"export: wrote {path.name}\n")
+    _write_drift(findings, stream)
+    if not written and not findings:
+        stream.write("export: no drift\n")
+
+
+def _catalog_digest(path: Path) -> str:
+    """Return the hex SHA-256 of the catalog bytes, or ``unknown``."""
+    try:
+        return hashlib.sha256(path.read_bytes()).hexdigest()
+    except OSError:
+        return "unknown"
+
+
+def _write_drift(findings: Iterable[str], stream: TextIO) -> None:
+    """Write one ``export: <file>: <reason>`` line per drift finding."""
+    for finding in findings:
+        stream.write(f"export: {finding}\n")
 
 
 def _write_envelope(envelope: Envelope, stream: TextIO) -> None:

@@ -12,6 +12,8 @@ The CLI is tested as a contract at its seams:
 
 from __future__ import annotations
 
+import errno
+import hashlib
 import json
 import sys
 from collections.abc import Mapping, Sequence
@@ -32,6 +34,10 @@ from read_tools.cli import (
     CATALOG_ENV_VAR,
     CATALOG_ENV_VAR_ALIASES,
     DEFAULT_CATALOG_PATH,
+    EXIT_CATALOG_ERROR,
+    EXIT_OK,
+    EXIT_SPEC_DRIFT,
+    EXIT_TOOL_ERROR,
     CatalogCommandRunner,
     build_command_runner,
     build_executor,
@@ -58,9 +64,14 @@ from read_tools.native.files import HANDLERS as FILES_HANDLERS
 from read_tools.native.metrics import HANDLERS as METRICS_HANDLERS
 from read_tools.native.search import HANDLERS as SEARCH_HANDLERS
 from read_tools.policy import Policy
+from read_tools.projections import PROVIDERS, ProjectionError
 from read_tools.registry import HandlerRegistry
 
 FIXTURE = Path(__file__).resolve().parent / "fixtures" / "catalog" / "valid_minimal.json"
+
+#: The shipped catalog: the export load pins ``cwd`` and anchors policy roots, so
+#: it cannot use the one-tool fixture the ``call`` tests inject.
+SHIPPED_CATALOG = Path(__file__).resolve().parents[1] / "tools" / "tools.json"
 
 
 # ---------------------------------------------------------------------------
@@ -606,3 +617,353 @@ def test_write_envelope_serialises_non_json_values() -> None:
     payload = json.loads(stream.getvalue())
 
     assert payload["data"]["path"] == "/tmp/x"
+
+
+# ---------------------------------------------------------------------------
+# Export path: parser, writes, --check, refusals and --explain
+# ---------------------------------------------------------------------------
+
+
+def _export_out(tmp_path: Path) -> Path:
+    """Return an absent output directory under ``tmp_path``."""
+    return tmp_path / "specs"
+
+
+def _spec_names() -> list[str]:
+    """Return the seven committed artifact names in write order."""
+    return [f"{provider}.json" for provider in PROVIDERS] + ["manifest.json"]
+
+
+def test_parser_accepts_common_options_before_and_after_export() -> None:
+    """The export subparser repeats the common options without overriding."""
+    parser = build_parser()
+
+    before = parser.parse_args(["--explain", "--catalog", "a.json", "export"])
+    after = parser.parse_args(["export", "--explain", "--catalog", "b.json"])
+
+    assert before.command == "export"
+    assert before.explain is True
+    assert before.catalog == "a.json"
+    assert after.explain is True
+    assert after.catalog == "b.json"
+
+
+def test_export_parser_defaults() -> None:
+    """``export`` alone means a full write into ``specs``."""
+    args = build_parser().parse_args(["export"])
+
+    assert args.provider == "all"
+    assert args.out == "specs"
+    assert args.check is False
+
+
+def test_export_parser_rejects_an_unknown_provider(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """An unknown provider is an argparse usage error, not a projection refusal."""
+    with pytest.raises(SystemExit) as exc_info:
+        build_parser().parse_args(["export", "--provider", "nope"])
+
+    assert exc_info.value.code == EXIT_CATALOG_ERROR
+    assert "invalid choice" in capsys.readouterr().err
+
+
+def test_export_exit_statuses_are_distinct() -> None:
+    """``3`` is export-only drift; the call statuses keep their meanings."""
+    assert EXIT_SPEC_DRIFT == 3
+    assert (EXIT_OK, EXIT_TOOL_ERROR, EXIT_CATALOG_ERROR) == (0, 1, 2)
+    assert len({EXIT_OK, EXIT_TOOL_ERROR, EXIT_CATALOG_ERROR, EXIT_SPEC_DRIFT}) == 4
+
+
+def test_export_writes_the_full_artifact_set(tmp_path: Path) -> None:
+    """A full export writes six payloads and one manifest, silently."""
+    out = _export_out(tmp_path)
+
+    code, stdout, stderr = run_cli(["export", "--catalog", str(SHIPPED_CATALOG), "--out", str(out)])
+
+    assert code == EXIT_OK
+    assert stdout == ""
+    assert stderr == ""
+    assert sorted(path.name for path in out.iterdir()) == sorted(_spec_names())
+    assert all(path.is_file() for path in out.iterdir())
+
+
+def test_export_partial_provider_writes_one_file_and_no_manifest(tmp_path: Path) -> None:
+    """A ``--provider`` write never touches the manifest (E15)."""
+    out = _export_out(tmp_path)
+
+    code, stdout, _ = run_cli(
+        [
+            "export",
+            "--catalog",
+            str(SHIPPED_CATALOG),
+            "--out",
+            str(out),
+            "--provider",
+            "gemini",
+        ]
+    )
+
+    assert code == EXIT_OK
+    assert stdout == ""
+    assert [path.name for path in out.iterdir()] == ["gemini.json"]
+
+
+def test_export_check_is_fresh_after_a_write(tmp_path: Path) -> None:
+    """A full ``--check`` on a just-written tree reports nothing."""
+    out = _export_out(tmp_path)
+    argv = ["--catalog", str(SHIPPED_CATALOG), "--out", str(out)]
+    run_cli(["export", *argv])
+
+    code, stdout, stderr = run_cli(["export", *argv, "--check"])
+
+    assert code == EXIT_OK
+    assert stdout == ""
+    assert stderr == ""
+
+
+def test_export_check_reports_drift_and_exits_three(tmp_path: Path) -> None:
+    """A missing, edited or stray entry is drift, and nothing is repaired."""
+    out = _export_out(tmp_path)
+    argv = ["--catalog", str(SHIPPED_CATALOG), "--out", str(out)]
+    run_cli(["export", *argv])
+    (out / "gemini.json").unlink()
+    (out / "anthropic.json").write_text("{}\n", encoding="utf-8")
+    (out / "notes.txt").write_text("stray\n", encoding="utf-8")
+    before = {path.name: path.read_bytes() for path in out.iterdir()}
+
+    code, stdout, stderr = run_cli(["export", *argv, "--check"])
+
+    assert code == EXIT_SPEC_DRIFT
+    assert stdout == ""
+    assert stderr.splitlines() == [
+        "export: anthropic.json: content differs",
+        "export: gemini.json: missing",
+        "export: notes.txt: unexpected",
+    ]
+    # A comparison mode is not a repair mode (E10).
+    assert {path.name: path.read_bytes() for path in out.iterdir()} == before
+
+
+@pytest.mark.parametrize("entry", ["extra.json", "nested"])
+def test_export_check_reports_an_unexpected_entry(tmp_path: Path, entry: str) -> None:
+    """A stray provider file or a subdirectory is ``unexpected`` (E14)."""
+    out = _export_out(tmp_path)
+    argv = ["--catalog", str(SHIPPED_CATALOG), "--out", str(out)]
+    run_cli(["export", *argv])
+    target = out / entry
+    if entry == "nested":
+        target.mkdir()
+    else:
+        target.write_text("{}\n", encoding="utf-8")
+
+    code, _, stderr = run_cli(["export", *argv, "--check"])
+
+    assert code == EXIT_SPEC_DRIFT
+    assert stderr == f"export: {entry}: unexpected\n"
+
+
+def test_export_check_absent_directory_reports_every_missing_file(tmp_path: Path) -> None:
+    """A check never creates ``--out`` and names every expected file (E10)."""
+    out = _export_out(tmp_path)
+
+    code, stdout, stderr = run_cli(
+        ["export", "--catalog", str(SHIPPED_CATALOG), "--out", str(out), "--check"]
+    )
+
+    assert code == EXIT_SPEC_DRIFT
+    assert stdout == ""
+    assert stderr.splitlines() == [f"export: {name}: missing" for name in sorted(_spec_names())]
+    assert not out.exists()
+
+
+def test_export_check_partial_provider_has_one_global_expected_set(
+    tmp_path: Path,
+) -> None:
+    """``--provider gemini --check`` ignores the other files, even stale ones."""
+    out = _export_out(tmp_path)
+    argv = ["--catalog", str(SHIPPED_CATALOG), "--out", str(out)]
+    run_cli(["export", *argv])
+    (out / "anthropic.json").write_text("{}\n", encoding="utf-8")
+
+    code, stdout, stderr = run_cli(["export", *argv, "--check", "--provider", "gemini"])
+
+    assert code == EXIT_OK
+    assert stdout == ""
+    assert stderr == ""
+
+
+def test_export_missing_catalog_is_one_stderr_line(tmp_path: Path) -> None:
+    """A missing catalog is ``export: read at <path>``, exit ``2``, no write."""
+    out = _export_out(tmp_path)
+    missing = tmp_path / "absent.json"
+
+    code, stdout, stderr = run_cli(["export", "--catalog", str(missing), "--out", str(out)])
+
+    assert code == EXIT_CATALOG_ERROR
+    assert stdout == ""
+    assert stderr == f"export: read at {missing}\n"
+    assert not out.exists()
+
+
+def test_export_unparseable_catalog_is_one_stderr_line(tmp_path: Path) -> None:
+    """A malformed catalog is ``export: parse at <path>``, exit ``2``."""
+    out = _export_out(tmp_path)
+    broken = tmp_path / "broken.json"
+    broken.write_text("{", encoding="utf-8")
+
+    code, stdout, stderr = run_cli(["export", "--catalog", str(broken), "--out", str(out)])
+
+    assert code == EXIT_CATALOG_ERROR
+    assert stdout == ""
+    assert stderr == f"export: parse at {broken}\n"
+    assert not out.exists()
+
+
+def test_export_catalog_explain_prints_detail_and_violations() -> None:
+    """``--explain`` adds the catalog detail and violations under the refusal."""
+    violation = CatalogViolation(code="L_ROOT_UNSAFE", path="$.policy", message="bad root")
+    exc = CatalogError("linter", path="$.policy", violations=(violation,), detail="root")
+    stream = StringIO()
+
+    from read_tools.cli import _explain_export_catalog_error
+
+    _explain_export_catalog_error(exc, stream)
+
+    assert stream.getvalue() == "  detail: root\n  L_ROOT_UNSAFE $.policy: bad root\n"
+
+
+def test_export_projection_refusal_names_provider_and_tool(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The line is composed from the fields, never from ``str(exc)``."""
+
+    def refuse(*_args: Any, **_kwargs: Any) -> tuple[Path, ...]:
+        raise ProjectionError("name_shape", provider="gemini", tool_name="read_file")
+
+    monkeypatch.setattr("read_tools.cli.write_specs", refuse)
+
+    code, stdout, stderr = run_cli(
+        ["export", "--catalog", str(SHIPPED_CATALOG), "--out", str(_export_out(tmp_path))]
+    )
+
+    assert code == EXIT_CATALOG_ERROR
+    assert stdout == ""
+    assert stderr == "export: gemini/read_file: name_shape\n"
+
+
+def test_export_projection_refusal_without_context_degrades(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A context-free ``ProjectionError`` prints ``export: projection: <reason>``."""
+
+    def refuse(*_args: Any, **_kwargs: Any) -> tuple[str, ...]:
+        raise ProjectionError("dangling_ref")
+
+    monkeypatch.setattr("read_tools.cli.check_specs", refuse)
+
+    code, stdout, stderr = run_cli(
+        [
+            "export",
+            "--catalog",
+            str(SHIPPED_CATALOG),
+            "--out",
+            str(_export_out(tmp_path)),
+            "--check",
+        ]
+    )
+
+    assert code == EXIT_CATALOG_ERROR
+    assert stdout == ""
+    assert stderr == "export: projection: dangling_ref\n"
+
+
+def test_export_os_error_names_reason_and_path(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An ``OSError`` with a filename is one ``export: <reason> at <path>`` line."""
+
+    def refuse(*_args: Any, **_kwargs: Any) -> tuple[Path, ...]:
+        raise OSError(errno.EACCES, "Permission denied", "/blocked/specs")
+
+    monkeypatch.setattr("read_tools.cli.write_specs", refuse)
+
+    code, stdout, stderr = run_cli(
+        ["export", "--catalog", str(SHIPPED_CATALOG), "--out", str(_export_out(tmp_path))]
+    )
+
+    assert code == EXIT_CATALOG_ERROR
+    assert stdout == ""
+    assert stderr == "export: Permission denied at /blocked/specs\n"
+
+
+def test_export_refuses_an_unsafe_output_directory(tmp_path: Path) -> None:
+    """An existing non-directory ``--out`` is refused before any write."""
+    out = tmp_path / "specs"
+    out.write_text("not a directory\n", encoding="utf-8")
+
+    code, stdout, stderr = run_cli(["export", "--catalog", str(SHIPPED_CATALOG), "--out", str(out)])
+
+    assert code == EXIT_CATALOG_ERROR
+    assert stdout == ""
+    assert stderr == f"export: refusing non-directory output path: {out}\n"
+    assert out.read_text(encoding="utf-8") == "not a directory\n"
+
+
+def test_export_explain_summary_after_a_write(tmp_path: Path) -> None:
+    """``--explain`` reports the catalog digest, output directory and files."""
+    out = _export_out(tmp_path)
+    digest = hashlib.sha256(SHIPPED_CATALOG.read_bytes()).hexdigest()
+
+    code, stdout, stderr = run_cli(
+        ["export", "--catalog", str(SHIPPED_CATALOG), "--out", str(out), "--explain"]
+    )
+
+    assert code == EXIT_OK
+    assert stdout == ""
+    assert stderr.splitlines() == [
+        f"export: catalog {SHIPPED_CATALOG} (sha256 {digest})",
+        f"export: out {out} (provider all)",
+        *[f"export: wrote {name}" for name in _spec_names()],
+    ]
+
+
+def test_export_explain_check_reports_no_drift(tmp_path: Path) -> None:
+    """A fresh ``--check --explain`` says so and exits ``0``."""
+    out = _export_out(tmp_path)
+    argv = ["--catalog", str(SHIPPED_CATALOG), "--out", str(out), "--explain"]
+    run_cli(["export", *argv])
+
+    code, stdout, stderr = run_cli(["export", *argv, "--check"])
+
+    assert code == EXIT_OK
+    assert stdout == ""
+    assert stderr.splitlines()[-1] == "export: no drift"
+
+
+def test_export_explain_check_lists_findings(tmp_path: Path) -> None:
+    """``--explain`` lists each finding once, after the resolved paths."""
+    out = _export_out(tmp_path)
+    argv = ["--catalog", str(SHIPPED_CATALOG), "--out", str(out), "--explain"]
+    run_cli(["export", *argv])
+    (out / "mcp.json").unlink()
+
+    code, stdout, stderr = run_cli(["export", *argv, "--check"])
+
+    assert code == EXIT_SPEC_DRIFT
+    assert stdout == ""
+    assert stderr.splitlines()[-1] == "export: mcp.json: missing"
+    assert "export: no drift" not in stderr
+
+
+def test_catalog_digest_reports_unknown_when_unreadable(tmp_path: Path) -> None:
+    """The diagnostic digest never fails a completed export."""
+    from read_tools.cli import _catalog_digest
+
+    assert _catalog_digest(tmp_path / "absent.json") == "unknown"
+    assert (
+        _catalog_digest(SHIPPED_CATALOG) == hashlib.sha256(SHIPPED_CATALOG.read_bytes()).hexdigest()
+    )
