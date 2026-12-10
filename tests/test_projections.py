@@ -47,6 +47,8 @@ from read_tools.projections import (
     _tables,
     anthropic,
     anthropic_tools,
+    gemini,
+    gemini_tools,
     openai_chat,
     openai_chat_tools,
     openai_responses,
@@ -732,7 +734,7 @@ def _payload_values(value: Any) -> list[Any]:
 
 def test_providers_lists_only_the_adapters_that_exist() -> None:
     """``PROVIDERS`` grows with the adapters and never runs ahead of them (D5)."""
-    assert PROVIDERS == ("openai_chat", "openai_responses", "anthropic")
+    assert PROVIDERS == ("openai_chat", "openai_responses", "anthropic", "gemini")
     assert set(PROVIDERS) <= set(EXPECTED_PROVIDERS)
 
 
@@ -1259,3 +1261,315 @@ def test_anthropic_projection_cannot_reach_the_catalog(shipped_catalog: Catalog)
     assert tool.parameters["properties"]["path"]["x-validator"] == "sandboxed-path"
     fresh = anthropic.to_tool(tool)
     assert fresh["input_schema"]["properties"]["path"]["maxLength"] == expected
+
+
+# ---------------------------------------------------------------------------
+# gemini adapter (plan §5.4, §9.2, §9.3)
+# ---------------------------------------------------------------------------
+
+#: Gemini's ``Type`` enum (§5.4): the only values a projected ``type`` may hold.
+EXPECTED_GEMINI_TYPES: Final[frozenset[str]] = frozenset(
+    {"OBJECT", "STRING", "INTEGER", "NUMBER", "BOOLEAN", "ARRAY", "NULL"}
+)
+
+#: The lowercase canonical types that map onto that enum.
+CANONICAL_TYPES: Final[tuple[str, ...]] = (
+    "object",
+    "string",
+    "integer",
+    "number",
+    "boolean",
+    "array",
+    "null",
+)
+
+
+def _declarations(catalog: Catalog) -> list[dict[str, Any]]:
+    """Return the declarations of the bare ``functionDeclarations`` fragment."""
+    return gemini.tools(catalog)["functionDeclarations"]
+
+
+def _type_values(value: Any) -> list[Any]:
+    """Return every value stored under a ``type`` key at any depth (structural)."""
+    found: list[Any] = []
+    stack: list[Any] = [value]
+    while stack:
+        node = stack.pop()
+        if isinstance(node, Mapping):
+            if "type" in node:
+                found.append(node["type"])
+            stack.extend(node.values())
+        elif isinstance(node, list):
+            stack.extend(node)
+    return found
+
+
+def test_gemini_projection_is_the_bare_function_declarations_fragment(
+    shipped_catalog: Catalog,
+) -> None:
+    """Exactly ``{functionDeclarations: [...]}`` -- no request-shaped ``tools`` key (§5.4)."""
+    payload = gemini.tools(shipped_catalog)
+
+    assert set(payload) == {"functionDeclarations"}
+    assert "tools" not in payload
+    assert len(payload["functionDeclarations"]) == len(shipped_catalog.tools)
+    for declaration in payload["functionDeclarations"]:
+        assert set(declaration) == {"name", "description", "parameters"}
+
+
+def test_gemini_declarations_are_one_per_tool_in_catalog_order(
+    shipped_catalog: Catalog,
+) -> None:
+    """One declaration per tool, in catalog order, identical to the alias (§4)."""
+    payload = gemini_tools(shipped_catalog)
+
+    assert [entry["name"] for entry in payload["functionDeclarations"]] == list(
+        shipped_catalog.tool_names
+    )
+    assert payload == gemini.tools(shipped_catalog)
+    assert gemini_tools is gemini.tools
+
+
+def test_gemini_types_are_the_uppercase_enum_members(shipped_catalog: Catalog) -> None:
+    """Every ``type`` in every declaration is an uppercase Gemini member (§5.4)."""
+    for declaration in _declarations(shipped_catalog):
+        types = _type_values(declaration)
+        assert types, declaration["name"]
+        assert set(types) <= EXPECTED_GEMINI_TYPES
+
+
+def test_gemini_read_file_declaration_is_transformed_as_documented(
+    shipped_catalog: Catalog,
+) -> None:
+    """``read_file`` shows all three effects: uppercase type, no extra keys, no ``nullable``."""
+    tool = shipped_catalog.tool("read_file")
+    assert tool is not None
+
+    declaration = gemini.to_tool(tool)
+    parameters = declaration["parameters"]
+
+    assert set(declaration) == {"name", "description", "parameters"}
+    assert declaration["name"] == tool.name
+    assert declaration["description"] == tool.description
+    assert parameters["type"] == "OBJECT"
+    assert "additionalProperties" not in parameters
+    assert list(parameters["properties"]) == ["path", "offset", "limit"]
+    assert [parameters["properties"][name]["type"] for name in ("path", "offset", "limit")] == [
+        "STRING",
+        "INTEGER",
+        "INTEGER",
+    ]
+    assert "nullable" not in parameters["properties"]["path"]
+    assert parameters["properties"]["limit"]["default"] == 200
+
+
+def test_gemini_projection_drops_additional_properties_everywhere(
+    shipped_catalog: Catalog,
+) -> None:
+    """The recorded drop applies at every depth of every declaration (§6.2)."""
+    assert "additionalProperties" in DROPS["gemini"]
+    for declaration in _declarations(shipped_catalog):
+        assert "additionalProperties" not in iter_keywords(declaration["parameters"])
+
+
+def test_gemini_projection_carries_no_private_key(shipped_catalog: Catalog) -> None:
+    """No ``x-*`` survives at any depth, for every shipped tool (P1, §1.2)."""
+    for declaration in _declarations(shipped_catalog):
+        parsed = json.loads(json.dumps(declaration))
+        assert iter_private_keys(parsed) == frozenset()
+        assert "x-validator" not in json.dumps(parsed)
+
+
+def test_gemini_projection_keeps_the_documented_keywords(shipped_catalog: Catalog) -> None:
+    """Everything else the provider can express survives verbatim (§5.4)."""
+    tool = shipped_catalog.tool("read_file")
+    assert tool is not None
+
+    parameters = gemini.to_tool(tool)["parameters"]
+
+    assert parameters["required"] == ["path"]
+    assert parameters["properties"]["path"]["minLength"] == 1
+    assert parameters["properties"]["path"]["maxLength"] == 4096
+    assert (
+        parameters["properties"]["path"]["description"]
+        == (tool.parameters["properties"]["path"]["description"])
+    )
+
+
+def test_gemini_projection_never_carries_a_validator_name(shipped_catalog: Catalog) -> None:
+    """No payload value equals a validator name, structurally not by substring (D14)."""
+    validator_names = set(VALIDATOR_NAMES)
+    for declaration in _declarations(shipped_catalog):
+        assert not (set(_payload_values(declaration)) & validator_names)
+
+
+def test_gemini_projection_cannot_reach_the_catalog(shipped_catalog: Catalog) -> None:
+    """Mutating the declaration leaves the tool and a fresh projection intact (P3)."""
+    tool = shipped_catalog.tool("read_file")
+    assert tool is not None
+    expected = tool.parameters["properties"]["path"]["maxLength"]
+
+    declaration = gemini.to_tool(tool)
+    declaration["parameters"]["properties"]["path"]["maxLength"] = 1
+
+    assert tool.parameters["properties"]["path"]["maxLength"] == expected
+    assert tool.parameters["properties"]["path"]["x-validator"] == "sandboxed-path"
+    assert gemini.to_tool(tool)["parameters"]["properties"]["path"]["maxLength"] == expected
+
+
+def test_gemini_normalises_a_nullable_union_to_type_plus_nullable() -> None:
+    """``["integer", "null"]`` becomes ``type: INTEGER, nullable: true`` (§5.4)."""
+    tool = _strict_tool(
+        {
+            "type": "object",
+            "additionalProperties": False,
+            "required": ["count"],
+            "properties": {"count": {"type": ["integer", "null"], "minimum": 0}},
+        }
+    )
+
+    parameters = gemini.to_tool(tool)["parameters"]
+
+    count = parameters["properties"]["count"]
+    assert list(count) == ["type", "nullable", "minimum"]
+    assert count == {"type": "INTEGER", "nullable": True, "minimum": 0}
+    assert parameters["type"] == "OBJECT"
+
+
+def test_gemini_normalises_a_repeated_null_in_a_union() -> None:
+    """``[X, "null", "null"]`` collapses to the two-member case, not a union."""
+    tool = _strict_tool(
+        {"type": "object", "properties": {"name": {"type": ["string", "null", "null"]}}}
+    )
+
+    name = gemini.to_tool(tool)["parameters"]["properties"]["name"]
+
+    assert name == {"type": "STRING", "nullable": True}
+
+
+def test_gemini_uppercases_a_single_member_union_without_nullable() -> None:
+    """A one-member list carries no ``null``, so nothing becomes nullable."""
+    tool = _strict_tool({"type": "object", "properties": {"name": {"type": ["string"]}}})
+
+    name = gemini.to_tool(tool)["parameters"]["properties"]["name"]
+
+    assert name == {"type": "STRING"}
+
+
+@pytest.mark.parametrize("union", [["integer", "string"], ["string", "integer", "null"]])
+def test_gemini_refuses_a_non_null_union(union: list[str]) -> None:
+    """Gemini has no union type, so a two-member union is refused, never narrowed."""
+    tool = _strict_tool({"type": "object", "properties": {"value": {"type": union}}})
+
+    with pytest.raises(ProjectionError) as refused:
+        gemini.to_tool(tool)
+
+    assert refused.value.provider == "gemini"
+    assert refused.value.tool_name == "synthetic"
+    assert refused.value.reason == "type-union: $.value"
+    assert "integer" not in str(refused.value)
+
+
+def test_gemini_refuses_a_union_at_any_depth() -> None:
+    """The transform walks ``properties`` and ``items``, not only the root (§5.4)."""
+    tool = _strict_tool(
+        {
+            "type": "object",
+            "properties": {
+                "rows": {"type": "array", "items": {"type": ["integer", "string"]}},
+            },
+        }
+    )
+
+    with pytest.raises(ProjectionError) as refused:
+        gemini.to_tool(tool)
+
+    assert refused.value.reason == "type-union: $.rows[]"
+
+
+def test_gemini_refuses_a_type_outside_its_enum() -> None:
+    """A type the enum cannot express is refused; only the path is echoed."""
+    tool = _strict_tool({"type": "object", "properties": {"id": {"type": "uuid"}}})
+
+    with pytest.raises(ProjectionError) as refused:
+        gemini.to_tool(tool)
+
+    assert refused.value.reason == "type-unsupported: $.id"
+    assert "uuid" not in str(refused.value)
+
+
+def test_gemini_projection_re_raises_filter_refusal_with_context() -> None:
+    """A context-free filter refusal gains both identifiers and echoes no value (§3.2)."""
+    tool = _strict_tool({"type": "object", "format": "uuid"})
+
+    with pytest.raises(ProjectionError) as refused:
+        gemini.to_tool(tool)
+
+    assert refused.value.provider == "gemini"
+    assert refused.value.tool_name == "synthetic"
+    assert refused.value.reason == "keyword-not-canonical: format"
+    assert "uuid" not in str(refused.value)
+
+
+@given(schema=CANONICAL_SCHEMAS)
+@settings(max_examples=100, deadline=None)
+def test_gemini_transformed_output_stays_inside_the_documented_subset(
+    schema: dict[str, Any],
+) -> None:
+    """No lowercase type, no ``additionalProperties``, no ``x-*``, JSON-clean (§5.4)."""
+    tool = _strict_tool(schema)
+
+    try:
+        parameters = gemini.to_tool(tool)["parameters"]
+    except ProjectionError as refused:
+        # Only the union branch may refuse a canonical-vocabulary schema; the
+        # generated schemas carry string types, so this path should not happen.
+        assert refused.reason.startswith("type-")
+        return
+
+    assert set(_type_values(parameters)) <= EXPECTED_GEMINI_TYPES
+    assert "additionalProperties" not in iter_keywords(parameters)
+    assert iter_private_keys(parameters) == frozenset()
+    assert json.loads(json.dumps(parameters)) == parameters
+
+
+@given(members=st.lists(st.sampled_from(CANONICAL_TYPES), min_size=0, max_size=4))
+@settings(max_examples=100, deadline=None)
+def test_gemini_only_normalises_a_single_member_union(members: list[str]) -> None:
+    """``[X]``/``[X, "null"]`` normalise; every other union is refused (§5.4)."""
+    tool = _strict_tool({"type": "object", "properties": {"value": {"type": members}}})
+    distinct = list(dict.fromkeys(members))
+    non_null = [member for member in distinct if member != "null"]
+
+    if len(non_null) == 1:
+        value = gemini.to_tool(tool)["parameters"]["properties"]["value"]
+        assert value["type"] == non_null[0].upper()
+        assert ("nullable" in value) is ("null" in distinct)
+        if "nullable" in value:
+            assert value["nullable"] is True
+    else:
+        with pytest.raises(ProjectionError) as refused:
+            gemini.to_tool(tool)
+        assert refused.value.reason == "type-union: $.value"
+
+
+@pytest.mark.parametrize("value", [["integer", 3], 3, True])
+def test_gemini_refuses_a_malformed_type_value(value: Any) -> None:
+    """A type that is neither a string nor a list of strings is refused silently."""
+    tool = _strict_tool({"type": "object", "properties": {"id": {"type": value}}})
+
+    with pytest.raises(ProjectionError) as refused:
+        gemini.to_tool(tool)
+
+    assert refused.value.reason == "type-unsupported: $.id"
+    assert refused.value.provider == "gemini"
+
+
+def test_gemini_copies_a_non_schema_property_value_verbatim() -> None:
+    """A malformed member is data: copied, never interpreted or transformed."""
+    tool = _strict_tool({"type": "object", "properties": {"odd": ["not", "a", "schema"]}})
+
+    parameters = gemini.to_tool(tool)["parameters"]
+
+    assert parameters["properties"]["odd"] == ["not", "a", "schema"]
+    assert parameters["type"] == "OBJECT"
