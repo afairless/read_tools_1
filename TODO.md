@@ -1,91 +1,32 @@
-# Implementation Plan: Model Projections — Private-Keyword Fix and Provider Adapters
+# Implementation Plan: Provider Spec Export — Committed JSON Artifacts and `read-tools export`
 
-Source: `docs/research/model-projections-plan.md` (v1, decisions D1–D14 and §15
-assumptions resolved, review findings folded in)
+Source: `docs/research/provider-spec-export-plan.md` (v1, decisions E1–E16 resolved, including the revised E6 and added E13–E16)
 
-Normative predecessors: `docs/research/read-only-tool-catalog-plan.md` (v2) and
-`docs/research/read-only-tool-catalog-v1.1-extension-plan.md` (v1.1) remain
-normative for the catalog document, dispatch pipeline, envelope, validators,
-glob grammar and path policy. Frozen reference: `docs/research/tool.py`
-(byte-identical, v2 R15).
+Normative predecessor: `docs/research/model-projections-plan.md` (v1, decisions D1–D14) remains in force for the canonical/public schema split, the six provider payload shapes, the keyword tables, the drift guard and `ProjectionError`. It stays byte-identical. This plan is normative only for the artifact layout, the manifest, the byte contract, the exporter module and the `export` subcommand. It changes no projection, no tool, no validator, no envelope and no catalog byte.
 
-Every step is one logical unit: code + tests + `bash scripts/check.sh` green +
-one conventional commit, per the incremental-development workflow. No step may
-start while its predecessor is uncommitted. Target end state: six provider
-projection modules behind one canonical schema filter, zero `x-*` keys in any
-model-visible payload, and `Catalog.to_openai_tools()` retained as an
-`x-`-clean compatibility alias. No tool, validator, envelope, catalog byte or
-`schema_version` changes.
+Every step is one logical unit: code + tests + `bash scripts/check.sh` green + one conventional commit, per the incremental-development workflow. No step may start while its predecessor is uncommitted.
 
 ## Steps
 
 | # | Commit message | Logical unit | Key deliverables | Tests | Plan §8 |
 | --- | --- | --- | --- | --- | --- |
-| 1 | feat: add projection error and keyword tables | Projection error and keyword vocabulary | `src/read_tools/projections/_errors.py` (`ProjectionError`: `ValueError` subclass carrying `provider`, `tool_name`, `reason`; `str()` never echoes schema values); `src/read_tools/projections/_tables.py` (`CANONICAL_PARAMETER_KEYWORDS`, `CANONICAL_RETURN_KEYWORDS`, `CANONICAL_KEYWORDS`, and all six `ALLOWLIST`/`DROPS` pairs from §6.1–§6.2, including `x-validator` and Gemini's `additionalProperties` drop); `projections/__init__.py` minimal re-exports per D13 | unit | row 1 (error and tables part) |
-| 2 | feat: add public schema filter for model-visible payloads | Public schema filter | `src/read_tools/projections/_schema.py` (`PRIVATE_PREFIX`, `public_schema(schema, allowlist, documented_drops)`, `iter_keywords`, `iter_private_keys`; `x-*` removed at every depth, `properties` member names and `required` copied verbatim, insertion order kept, retained values deep-copied, input never mutated); new `tests/test_projections.py` filter tests | unit, property-based | row 1 (schema part) |
-| 3 | fix: strip x-validator from the OpenAI chat tool projection | OpenAI chat projection (defect fix) | `src/read_tools/projections/openai_chat.py` (`to_tool`, `tools`); `catalog.py` `to_openai_tool`/`to_openai_tools` delegate through a local import; `projections/__init__.py` adds `PROVIDERS = ("openai_chat",)` and the `openai_chat_tools` alias; `tests/test_catalog.py::test_openai_projection_shape` compares against fixture parameters minus `x-validator` and asserts its absence explicitly | unit | row 1 (adapter and delegation part) |
-| 4 | feat: add OpenAI Responses tool projection | OpenAI Responses provider | `src/read_tools/projections/openai_responses.py` (`to_tool(tool, *, strict=False)`, `tools(*, strict=False)`, `_require_strict_compatible`); `EXPECTED_STRICT_COMPATIBLE` pinned in `tests/test_projections.py`; provider docstring records the observed provider-doc revision (§13) | unit | row 3 |
-| 5 | feat: add Anthropic tool projection | Anthropic provider | `src/read_tools/projections/anthropic.py` (`input_schema` envelope, `^[a-zA-Z0-9_-]{1,64}$` name refusal); provider docstring records the observed provider-doc revision | unit | row 4 |
-| 6 | feat: add Gemini function-declaration projection | Gemini provider | `src/read_tools/projections/gemini.py` (allowlist plus uppercase `type` transform, union-to-`nullable` normalisation, non-null union refusal; `additionalProperties` already recorded in `DROPS["gemini"]`); provider docstring records the observed provider-doc revision | unit, property-based | row 5 |
-| 7 | feat: add Bedrock toolSpec projection | Bedrock provider | `src/read_tools/projections/bedrock.py` (`toolSpec.inputSchema.json` wrapper; `[a-zA-Z0-9_-]{1,64}` name refusal); provider docstring records the observed provider-doc revision | unit | row 6 |
-| 8 | feat: add MCP tool declaration projection | MCP provider | `src/read_tools/projections/mcp.py` (`title`, `inputSchema`, `outputSchema` from sanitised `returns`, `annotations`, D12 `read_only is True` assertion, non-object `returns` refusal); provider docstring records the observed provider-doc revision | unit | row 7 |
-| 9 | feat: add provider projection registry and shared invariants | Provider registry and dispatch | `projections/__init__.py` (`PROVIDERS` finalised to six; `project_tools`/`project_tool` dispatch; `ProjectionError` and table re-exports; aliased helpers `openai_chat_tools`, `openai_responses_tools`, `anthropic_tools`, `gemini_tools`, `bedrock_tools`, `mcp_tools`); shared invariant matrix in `tests/test_projections.py` (P1–P5, structural forbidden-key and validator-value checks per D14) | unit, property-based | row 2 (reshaped) |
-| 10 | test: add projection drift guard and golden payloads | Projection verification harness | `tests/test_projections.py` drift guard over `PROVIDERS` × `EXPECTED_TOOL_NAMES` (imported from `tests/test_tools_json.py`, never redefined); `tests/fixtures/projections/<provider>/read_file.json` goldens for all six providers; removal of duplicated per-provider assertions | property-based, golden | row 8 |
-| 11 | docs: document model projections and provider keyword coverage | Documentation | README "Model projections" section replacing the chat-only snippet (six providers, a provider-to-function-to-payload-shape table, notable drops, the Gemini `additionalProperties` note plus the executor-still-enforces sentence, no-transport disclaimer, compatibility note); module docstrings with plan § references; `read_tools/__init__.py` and `catalog.py` docstrings updated from "the OpenAI projection" to "the model projections"; `tests/test_docs.py` README assertions and executable snippet; `tools/lint_catalog.py` untouched | unit | row 9 |
+| 1 | feat: add anchored catalog load for spec export | Export loader with anchored policy roots | `src/read_tools/export.py` (new) with module docstring naming plan v1 §2 and this plan §2–§5; constants `SPEC_FORMAT_VERSION`, `EXPORT_CWD`, `MANIFEST_FILENAME`, `GENERATOR`, `ALL_PROVIDERS`; `anchor_policy_roots` (deep copy, replaces `{cwd}` in `policy.allowed_roots` only, passes a document without the list through unchanged); `load_for_export` (read bytes → parse → anchor with `catalog_path.resolve().parent` → `loader(document, cwd=EXPORT_CWD)` → `(Catalog, raw_bytes)`; `OSError` → `CatalogError(REASON_READ)`, `JSONDecodeError` → `CatalogError(REASON_PARSE)`); `Catalog` under `TYPE_CHECKING`, no import of `export` from `projections/`, `native/`, `argv/` or `__init__.py`; new `tests/test_export.py` | unit, property-based | row 1 (load part) |
+| 2 | feat: add spec payload builders and rendering | Pure payload build, render and manifest layer | `src/read_tools/export.py`: `spec_filename`, `build_spec` (thin `project_tools` call), `build_specs` (in `PROVIDERS` order), `render_payload` (`indent=2, ensure_ascii=False, sort_keys=False` + one `\n`), `render_manifest` (`sort_keys=True` + one `\n`), `payloads_digest` (SHA-256 over rendered payloads in `PROVIDERS` order), `build_manifest` (`format_version`, `generator`, `export_cwd`, `catalog.sha256`, `payloads_sha256`, `catalog.schema_version`, `catalog.tool_count`, `providers` file and `declaration_count`, with one private helper for Gemini's `functionDeclarations` length); `tests/test_export.py` builders and render tests | unit, property-based | row 1 (build part) |
+| 3 | feat: add spec writer and drift checker | Committed-tree writer and `--check` comparison | `src/read_tools/export.py`: `write_specs` (create absent `out`, refuse symlink / existing non-directory / non-regular target with `NotADirectoryError`, build every requested payload and the full manifest in memory before the first write, return written paths in order, manifest only when `provider == ALL_PROVIDERS`); `check_specs` (returns ordered findings `"<file>: missing"`, `"<file>: content differs"`, `"<entry>: unexpected"`; global expected set `{<p>.json for p in PROVIDERS}` plus `manifest.json` whatever `--provider` says per E14; never writes, never creates `out`); `tests/test_export.py` idempotence, determinism across two directories, full `--check` matrix, partial-provider check, all-or-nothing `ProjectionError`, unsafe-target refusals | unit, property-based | row 1 (write/check part) |
+| 4 | feat: add read-tools export subcommand | CLI wiring for `export` | `src/read_tools/cli.py`: `export` subparser built with `_add_common_options(..., suppress=True)` so `--catalog`/`--explain` work before or after the subcommand; `_add_export_options` (`--provider`, `--out`, `--check`); `_run_export`; `EXIT_SPEC_DRIFT: Final = 3` and `__all__` addition; dispatch on `args.command` to `_run_call` or `_run_export`; total exception map (`CatalogError` → `export: <reason> at <path>`, `ProjectionError` → `export: <provider>/<tool>: <reason>` with the context-free `export: projection: <reason>` fallback, `OSError` → `export: <reason> at <path>`), all exit `2`; `--explain` summary on stderr only; stdout stays empty; no change to `_run_call` or the `call` parser; `tests/test_cli.py` new export cases | unit | row 2 |
+| 5 | feat: commit generated provider specs and manifest | Committed artifacts and artifact gate | `specs/manifest.json` plus `specs/<provider>.json` for all six providers, generated by `PYTHONPATH=src uv run --frozen python -m read_tools.cli export` from `tools/tools.json`; `tests/test_export.py` artifact gate: directory set exactly the six provider files plus `manifest.json`, every entry a regular file, bytes equal `render_*(build_*(load_for_export(tools/tools.json)))`, 23 declarations in `EXPECTED_TOOL_NAMES` order (imported, never redefined), no `x-` key at any depth and no validator-name value, no `strict` key in `openai_responses.json`, manifest `catalog.sha256` == SHA-256 of the catalog bytes, `payloads_sha256` == digest of the committed files, `tool_count`/`schema_version`/`export_cwd`/`format_version`/`declaration_count` == the pinned values, `specs/` not matched by `.gitignore`, and no handler or projection module imports `read_tools.export` | integration, unit | row 3 |
+| 6 | docs: document spec export and artifact layout | Documentation surface | `README.md`: `## Layout` gains `specs/`; new `### Generated provider specs` after `### Model projections` (reason, export command and `--provider`/`--out`/`--check` table, CI `--check` form, seven filenames with a one-line shape each, condensed manifest field table with what each digest proves per E13, `cwd="/"` note plus the JSON Schema `default` is annotation-only sentence, Gemini `{"tools": [...]}` wrapper note, `--check` contract and exit status `3`, explicit "no MCP server and no transport ship" sentence, a read-only snippet the suite can execute without writing); `src/read_tools/__init__.py` docstring names the exporter as a build tool that is intentionally not re-exported; `tests/test_docs.py` module docstring and README assertions extended | unit | row 4 |
 
 ## Notes
 
-**Reshaping decisions (user-confirmed).**
+**Reshaping decision (plan §8 row 1 split in three).** Plan row 1 delivers the whole exporter module in one commit. This plan splits it along the data pipeline — ingestion (`load_for_export`), transformation (`build_spec`, `build_specs`, rendering, `build_manifest`), output (`write_specs`, `check_specs`) — so each layer gets its own write-test-verify cycle, following the "data access before logic, core logic before output" ordering. Plan rows 2–4 are unchanged and keep their order: the CLI lands before the artifacts so the artifact commit is a command run, not a hand edit; docs land last so they describe shipped behaviour. No planned commit message duplicates an existing history subject.
 
-- **Registry moved after the providers.** Plan §8 row 2 finalises `PROVIDERS` to
-  six, dispatches every provider and re-exports six aliased helpers, but rows
-  3–7 create the five provider modules it needs. Its own "for every provider"
-  tests cannot be green before those modules exist. This plan therefore lands
-  the six adapters first (steps 4–8) and the registry/dispatch step last among
-  the code steps (step 9), following the "wiring last" ordering principle.
-  Steps 1–3 already ship the disclosure fix, so the defect still closes even if
-  a later adapter stalls.
-- **Plan step 1 split into three.** The foundation (error type and normative
-  tables), the filter engine and the adapter-plus-delegation fix each get their
-  own write-test-verify cycle. The defect fix remains the third commit.
-- **All six table pairs live in step 1.** The tables are frozen data with no
-  adapter dependency (D13), so completing them once lets every provider commit
-  be a pure filter plus envelope and lets the drift guard assert table totality
-  over the final six. Plan §8 row 2's "six table pairs completed" therefore
-  folds into step 1 rather than the registry step.
+**Verified against the shipped catalog and repository** (not re-derived during implementation): `tools/tools.json` SHA-256 is `67c8a6a76bc16335aabd795b7272da646182e95c9fc2eab75b9a5c294a97c418`; 23 tools; `schema_version` `1.1.0`; `policy.allowed_roots` is `["~", "{cwd}", "/etc", "/usr/share", "/opt", "/proc", "/usr/bin", "/usr/sbin"]`; `disk_usage.path.default` is `"{cwd}"`; `load_catalog` accepts an already-parsed `Mapping` and `cwd=` (E6/A8); `projections.PROVIDERS` is the six-name tuple in D5 order; no `specs/` directory exists yet; `.gitignore` ignores `build/` and `dist/` only, so `specs/` stays tracked (E2).
 
-**Verified against the shipped catalog** (not re-derived during implementation):
-23 tools; 50 `x-validator` occurrences in `tools/tools.json`; ten validator
-names in `VALIDATOR_NAMES`; no validator-name string occurs outside an
-`x-validator` value; no forbidden execution key occurs inside any
-`parameters`/`returns` schema; exactly seven strict-compatible tools
-(`command_available`, `read_env_var`, `service_status`, `memory_usage`,
-`load_average`, `git_show`, `calculator`); every tool name matches
-`[a-zA-Z0-9_-]{1,64}`; every `returns` is `type: "object"` with non-empty
-`required` and `properties`; all 23 tools are `read_only`; parameters contain no
-union types while returns contain 24 `type: [X, "null"]` occurrences.
+**Test ownership.** `tests/test_export.py` is created in step 1 and extended by steps 2, 3 and 5; the artifact gate in step 5 owns the committed files and is the only place that asserts their bytes. `EXPECTED_TOOL_NAMES` is always imported from `tests/test_tools_json.py`; `EXPECTED_TOOL_COUNT` and `SUPPORTED_SCHEMA_VERSION` come from `read_tools.catalog`. `tests/test_docs.py` already walks every importable module for docstrings, so `export.py` is covered automatically.
 
-**Test ownership.** `tests/test_projections.py` is created in step 2 and
-extended by later steps; provider shape tests are added in their own provider
-steps, and step 10 removes duplicates rather than introducing a second copy.
-`EXPECTED_TOOL_NAMES` is always imported from `tests/test_tools_json.py`.
-`tests/test_docs.py` already walks every importable module for docstrings, so
-new projection modules are covered automatically.
+**Out of scope (plan §12, deferred as decisions, not omissions):** MCP server transport, per-tool artifact files, the Responses `strict` variant, the Bedrock string form, OpenAPI projection, a `[project.scripts]` entry point, artifact signing, exporter runs on a dispatch path, live-provider conformance, and `specs/manifest.schema.json`. `tools/tools.json`, `tools/toolfile.schema.json`, `tools/lint_catalog.py`, `projections/**`, `EXPECTED_TOOL_COUNT`, `schema_version`, `pyproject.toml`, `uv.lock` and `scripts/check.sh` stay byte-identical.
 
-**Out of scope (plan §12, deferred as decisions, not omissions):** MCP server
-transport, OpenAPI document projection, any provider SDK or network conformance
-run, `strict: true` by default, a writable-capability variant, per-tool
-`openWorldHint`, and Chat Completions `strict` inside `function`. The plan's
-next-plan items (a)–(d) are non-blocking and stay unaddressed here.
+**Open questions.** None. Plan §8–§14 record no unresolved items; decisions E1–E16 are resolved.
 
-**Open questions.** None. Plan §14 records no unresolved open items, and the
-two ordering questions raised while writing this file were resolved by the user
-above.
-
-**Definition of done for every step:** `bash scripts/check.sh` green (ruff,
-`ruff format --check`, pyright, pytest at the `--cov-fail-under=95` gate, catalog
-linter, mandatory `bwrap` read-only proof), `git status` clean after the commit,
-no code from a later step included, and a conventional commit subject exactly as
-listed in the table. `tools/tools.json`, `toolfile.schema.json`,
-`lint_catalog.py`, `EXPECTED_TOOL_COUNT`, `SUPPORTED_SCHEMA_VERSION` and
-`uv.lock` stay byte-identical to `edda81b`.
+**Definition of done for every step:** `bash scripts/check.sh` green (ruff, `ruff format --check`, pyright, pytest at the `--cov-fail-under=95` gate, catalog linter, mandatory `bwrap` read-only proof), `git status` clean after the commit, no code from a later step included, and a conventional commit subject exactly as listed in the table.
